@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Nightly encrypted backup (03:15): built and verified on the internal disk, kept in
+  ~/agent-harbor/backups/outbox (MacBook pull), then copied to /Volumes/HomeData/agent-harbor/backups
+  with a hard time limit. Started through ops/harbor-fda-run by the granted Python so the copy
+  to HomeData is attributed to that Python (no privacy prompt).
+  Common to every Agent Harbor job on the mini (WP1, 2026-10-26): a LaunchAgent of miniowner
+  in gui/501 (never a LaunchDaemon, never a session-less user). The Python that runs is the venv
+  in /Users/miniowner/agent-harbor/venv, whose bin/python resolves to the Full Disk Access-granted
+  ~/.local/share/uv/python/cpython-3.12.12-macos-aarch64-none/bin/python3.12 (checked by
+  scripts/install-mini.sh). DISABLE_AUTOUPDATER=1: a new Claude Code binary would have no Full
+  Disk Access. TMPDIR and UV_CACHE_DIR are on the internal disk (~/.cache is a link to HomeData).
+  No UserName: the plist lives in ~/Library/LaunchAgents and runs as its owner.
+  No NumberOfProcesses: it is RLIMIT_NPROC, counted over ALL processes of the user
+  (the design notes). Installed and (re)loaded only by scripts/install-mini.sh.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentharbor.backup</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/miniowner/agent-harbor/venv/bin/python</string>
+    <string>-I</string>
+    <string>/Users/miniowner/agent-harbor/bin/harbor-fda-run</string>
+    <string>/bin/zsh</string>
+    <string>/Users/miniowner/agent-harbor/bin/harbor-backup-nightly</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/miniowner/.local/bin:/Users/miniowner/agent-harbor/venv/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/miniowner</string>
+    <key>DISABLE_AUTOUPDATER</key>
+    <string>1</string>
+    <key>TMPDIR</key>
+    <string>/Users/miniowner/agent-harbor/tmp/</string>
+    <key>UV_CACHE_DIR</key>
+    <string>/Users/miniowner/agent-harbor/.cache/uv</string>
+    <key>UV_PYTHON_DOWNLOADS</key>
+    <string>never</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>HARBOR_APP_ROOT</key>
+    <string>/Users/miniowner/agent-harbor</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>3</integer>
+    <key>Minute</key>
+    <integer>15</integer>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/Users/miniowner/agent-harbor</string>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/backup.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/backup.log</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>512</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>1024</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+</dict>
+</plist>

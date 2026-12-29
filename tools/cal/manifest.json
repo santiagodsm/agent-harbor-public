@@ -1,0 +1,17 @@
+{
+  "name": "cal",
+  "description": "Calendar app through harbor-mac. Read: harbor-cal calendars | events --from D --to D [--calendar C | --target default|family]. Create without asking Owner: harbor-cal create --title T --start D --end D --url harbor://action/<unique key> [--target family] [--all-day] [--location L] [--notes N]. --target default (Home) is the normal one; family (Family) only for clearly family items (kids, school, family plans). Calendar names come from ~/agent-harbor/config/harbor-mac-targets.json, never from you. After creating, say in your reply what you created (calendar, title, date and time) so Owner can ask you to undo it. harbor-cal update (--id I | --url U) and harbor-cal delete --url U work only on events you created (harbor://action/ URL); never change, accept or decline other people's events (risky item 4: ask Owner first with ask_owner). Events must start between yesterday and 400 days ahead and last at most 24 h (14 days all-day). Exit 3 = no access (tell Owner), exit 4 = refused by policy. Create is an upsert: it first looks in the calendar for the same thing (same --key, or a similar title that day) and updates your earlier event, or leaves Owner's own event alone, instead of adding a second one; the JSON says \"upsert\": created|updated|unchanged|linked and a \"message\": repeat it (e.g. 'already on your calendar, updated'). Pass --key matter/<n> when it belongs to a matter.",
+  "version": "1.4.0",
+  "type": "cli",
+  "enabled": true,
+  "agents": [
+    "shelly"
+  ],
+  "scopes": [
+    "personal"
+  ],
+  "secrets": [],
+  "cli": {
+    "path": "bin"
+  }
+}

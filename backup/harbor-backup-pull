@@ -1,0 +1,345 @@
+#!/usr/bin/python3
+"""Pull encrypted backups from the Mac mini into iCloud Drive (runs on the MacBook).
+
+  harbor-backup-pull --target miniowner@mac-mini.local
+                     [--target miniowner@mac-mini.tail0000.ts.net]
+                     --identity ~/.ssh/agent-harbor-backup
+                     [--dest ~/Library/Mobile Documents/com~apple~CloudDocs/AgentHarbor-Backups]
+                     [--state ~/agent-system/state/backup-pull.json]
+                     [--retention 30]
+
+Since 2026-10-26 (WP1) the backup key is a forced command in miniowner's authorized_keys on
+the mini (harbor-backup-serve over the internal-disk outbox); backups are plain encrypted files
+(.tgz.enc + .sha256; older .dmg images are still handled). --target may be given several times:
+they are tried in order (LAN first, then Tailscale) and the first that answers `list` is used.
+Talks to harbor-backup-serve through the forced command: `list`, then `get <name>` for every
+file not yet recorded in the state file. Each download goes to a temp file, is verified against
+the sha256 the server reported (and the .sha256 sidecar for images), then renamed into place;
+a failed download is deleted. If the mini is unreachable the script logs one line and exits 0.
+
+The destination folder is never listed. Under launchd, macOS privacy (TCC) lets /usr/bin/python3
+create, read, stat and delete its own files in iCloud Drive but not list the folder, so what is
+present is tracked in a state file outside iCloud (0600, directory 0700): one entry per verified
+file with size, sha256 and downloaded_at. With no state file, it is seeded by os.stat on each
+server-listed name (a known path needs no listing) plus a sha256 check. Retention unlinks the
+oldest names recorded in state beyond --retention; a failed unlink is logged once, kept as
+"prune_pending" and retried next run. Pruning is best-effort and never fails the run.
+Every run also records "last_run" ({"at", "ok", "downloaded", "failed"}, plus "reason" when the
+mini was unreachable or the destination unwritable) and, when ok, "last_success" with the same
+shape; ops/harbor-watchdog alerts when last_success is older than 3 h. The format stays version 1:
+readers that only know "files" ignore the new keys.
+Set HARBOR_SSH_CMD to replace the ssh executable (tests); target and command are appended.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import shlex
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import harbor_backup_common as bc  # noqa: E402
+
+DEFAULT_DEST = os.path.expanduser(
+    "~/Library/Mobile Documents/com~apple~CloudDocs/AgentHarbor-Backups"
+)
+DEFAULT_STATE = os.path.expanduser("~/agent-system/state/backup-pull.json")
+OK = "ok"
+PRUNE_PENDING = "prune_pending"
+
+
+def now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def ssh_base(target: str, identity: str) -> list:
+    override = os.environ.get("HARBOR_SSH_CMD")
+    if override:
+        return shlex.split(override) + [target]
+    return [
+        "ssh", "-i", os.path.expanduser(identity), "-o", "IdentitiesOnly=yes",
+        "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", target,
+    ]
+
+
+def remote_list(base: list):
+    try:
+        proc = subprocess.run(base + ["list"], capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    entries = []
+    for line in proc.stdout.decode().splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            entries.append((parts[0], int(parts[1]), parts[2]))
+    return entries
+
+
+# --- state file (outside iCloud) ---------------------------------------------------------------
+
+def load_state(path: str):
+    """Return the files dict, or None when there is no usable state file (then it is seeded)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        files = data.get("files")
+        if isinstance(files, dict):
+            return files
+        if "files" not in data and "last_run" in data:
+            return None  # only run records so far (e.g. the mini was never reachable): seed
+        bc.log("state file %s has no 'files'; reseeding" % path)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        bc.log("state file %s unreadable (%s); reseeding" % (path, e))
+    return None
+
+
+RUN_KEYS = ("last_run", "last_success")
+
+
+def load_runs(path: str) -> dict:
+    """The run records currently in the state file (empty if none or unreadable)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {k: data[k] for k in RUN_KEYS if isinstance(data.get(k), dict)}
+
+
+def save_state(path: str, files, runs=None) -> None:
+    """Write the state atomically. `runs` None keeps the run records already on disk;
+    `files` None writes only run records (no files known yet, so the next run seeds)."""
+    if runs is None:
+        runs = load_runs(path)
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    os.chmod(d, 0o700)
+    data = {"version": 1}
+    if files is not None:
+        data["files"] = files
+    data.update(runs)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def record_run(path: str, files, ok: bool, downloaded: int, failed: int, reason=None) -> None:
+    """Record this run's outcome for the watchdog. Best-effort: never changes the exit code."""
+    run = {"at": now_iso(), "ok": bool(ok), "downloaded": downloaded, "failed": failed}
+    if reason:
+        run["reason"] = reason
+    runs = load_runs(path)
+    runs["last_run"] = run
+    if ok:
+        runs["last_success"] = dict(run)
+    if files is None:
+        files = load_state(path)
+    try:
+        save_state(path, files, runs)
+    except OSError as e:
+        bc.log("WARN: cannot record run in %s (%s)" % (path, e.strerror or e))
+
+
+def present_and_matching(path: str, size: int, sha: str) -> bool:
+    """stat + sha256 of a known path; needs no directory listing."""
+    try:
+        st = os.stat(path)
+        return st.st_size == size and bc.sha256_file(path) == sha
+    except OSError:
+        return False
+
+
+def seed_state(dest: str, entries) -> dict:
+    files = {}
+    for name, size, sha in entries:
+        if present_and_matching(os.path.join(dest, name), size, sha):
+            files[name] = {"size": size, "sha256": sha, "downloaded_at": now_iso(),
+                           "status": OK, "seeded": True}
+    bc.log("state seeded: %d existing verified file(s) found by name" % len(files))
+    return files
+
+
+def is_backup(name: str) -> bool:
+    return name.endswith(".dmg") or name.endswith(bc.ENC_SUFFIX)
+
+
+# --- download ------------------------------------------------------------------------------------
+
+def fetch(base: list, name: str, dest_path: str, expected_sha: str) -> bool:
+    tmp = dest_path + ".part"
+    try:
+        with open(tmp, "wb") as fh:
+            proc = subprocess.run(base + ["get %s" % name], stdout=fh, stderr=subprocess.PIPE,
+                                  timeout=3600)
+        reason = None
+        if proc.returncode != 0:
+            reason = "transfer error"
+        elif bc.sha256_file(tmp) != expected_sha:
+            reason = "sha256 mismatch"
+        if reason:
+            os.remove(tmp)
+            bc.log("FAILED %s (%s)" % (name, reason))
+            return False
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest_path)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        bc.log("FAILED %s (%s)" % (name, getattr(e, "strerror", None) or e))
+        return False
+    bc.log("got    %s" % name)
+    return True
+
+
+def sidecar_disagrees(dest_path: str, sha: str) -> bool:
+    sidecar = os.path.join(os.path.dirname(dest_path), stem(os.path.basename(dest_path)) + ".sha256")
+    try:
+        with open(sidecar, encoding="utf-8") as fh:
+            expected = fh.read().split()[0]
+    except (OSError, IndexError):
+        return False  # no sidecar to cross-check; the server hash was already verified
+    return expected != sha
+
+
+# --- retention (by state, never by listing) -----------------------------------------------------
+
+def stem(name: str) -> str:
+    return bc.stem(name)
+
+
+def prune(dest: str, files: dict, retention: int) -> int:
+    """Unlink the oldest recorded images beyond `retention` (and retry pending ones).
+    Returns how many files are left pending. Never raises for filesystem errors."""
+    if retention <= 0:
+        return sum(1 for e in files.values() if e.get("status") == PRUNE_PENDING)
+    stems = sorted({stem(n) for n, e in files.items()
+                    if e.get("status") == OK and n.startswith("agent-harbor-")})
+    doomed = set(stems[:-retention])
+    targets = [n for n, e in files.items()
+               if e.get("status") == PRUNE_PENDING or (e.get("status") == OK and stem(n) in doomed)]
+    failed = []
+    for name in sorted(targets):
+        try:
+            os.unlink(os.path.join(dest, name))
+            bc.log("pruned %s" % name)
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            files[name]["status"] = PRUNE_PENDING
+            failed.append((name, e.strerror or str(e)))
+            continue
+        del files[name]
+    if failed:
+        bc.log("prune pending for %d file(s) (%s: %s); will retry next run"
+               % (len(failed), failed[0][1], ", ".join(n for n, _ in failed)))
+    return len(failed)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--target", required=True, action="append",
+                    help="user@host; repeat to try several in order (LAN, then Tailscale)")
+    ap.add_argument("--identity", default="~/.ssh/agent-harbor-backup")
+    ap.add_argument("--dest", default=DEFAULT_DEST)
+    ap.add_argument("--state", default=DEFAULT_STATE)
+    ap.add_argument("--retention", type=int, default=30)
+    a = ap.parse_args()
+    state_path = os.path.expanduser(a.state)
+
+    try:
+        os.makedirs(a.dest, mode=0o700, exist_ok=True)
+        probe = os.path.join(a.dest, ".harbor-backup-pull.probe")
+        with open(probe, "w") as fh:
+            fh.write("ok")
+        os.remove(probe)
+    except OSError as e:
+        bc.log("ERROR: cannot write to %s (%s); check macOS privacy access for this job"
+               % (a.dest, e.strerror or e))
+        record_run(state_path, None, False, 0, 0, "destination not writable")
+        return 1
+    files = load_state(state_path)
+    save_needed = files is None
+
+    base, entries = None, None
+    for target in a.target:
+        base = ssh_base(target, a.identity)
+        entries = remote_list(base)
+        if entries is not None:
+            break
+        bc.log("no answer from %s" % target)
+    if entries is None:
+        bc.log("mini unreachable or backup service refused; will retry later")
+        record_run(state_path, files, False, 0, 0, "mini unreachable")
+        return 0
+
+    if files is None:
+        files = seed_state(a.dest, entries)
+    try:
+        rc, downloaded, failures = pull(a, base, entries, files, state_path, save_needed)
+    except OSError as e:
+        bc.log("ERROR: cannot write state file %s (%s)" % (state_path, e.strerror or e))
+        return 1
+    record_run(state_path, files, rc == 0, downloaded, failures)
+    return rc
+
+
+def pull(a, base, entries, files: dict, state_path: str, save_needed: bool) -> tuple:
+    failures = 0
+    downloaded = 0
+    # never download what retention would prune right away (server keeping more than we do)
+    window = None
+    if a.retention > 0:
+        stems = {stem(n) for n, _s, _h in entries}
+        stems |= {stem(n) for n, e in files.items() if e.get("status") == OK}
+        window = set(sorted(stems)[-a.retention:])
+    # sidecars first so an image's hash can be cross-checked
+    for name, size, sha in sorted(entries, key=lambda e: (not e[0].endswith(".sha256"), e[0])):
+        dest_path = os.path.join(a.dest, name)
+        known = files.get(name)
+        if known and known.get("sha256") == sha:
+            if known.get("status") == PRUNE_PENDING or os.path.lexists(dest_path):
+                continue  # recorded and still there (stat of a known path, no listing)
+        if window is not None and stem(name) not in window:
+            continue
+        if not fetch(base, name, dest_path, sha):
+            failures += 1
+            continue
+        if is_backup(name) and sidecar_disagrees(dest_path, sha):
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
+            bc.log("FAILED %s (sidecar disagrees with server hash)" % name)
+            failures += 1
+            continue
+        files[name] = {"size": size, "sha256": sha, "downloaded_at": now_iso(), "status": OK}
+        downloaded += 1
+        save_needed = True
+        save_state(state_path, files)  # record each verified file as soon as it is in place
+
+    before = dict((n, dict(e)) for n, e in files.items())
+    pending = prune(a.dest, files, a.retention)
+    if save_needed or files != before:
+        save_state(state_path, files)
+    bc.log("done: %d downloaded, %d failed, %d listed, %d tracked, %d prune pending"
+           % (downloaded, failures, len(entries), len(files), pending))
+    return (1 if failures else 0), downloaded, failures
+
+
+if __name__ == "__main__":
+    sys.exit(main())

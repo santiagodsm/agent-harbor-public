@@ -1,0 +1,30 @@
+#!/bin/zsh
+# harbor-cal: thin wrapper over the harbor-mac helper (`harbor-mac cal ...`), the design notes.
+# JSON out, exit codes as the helper's (3 = not authorized or not installed: needs a setup session).
+# The helper itself enforces the configured targets (harbor-mac-targets.json); this wrapper only fixes the command group.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+# Task 0085 (A4b, design 7.4): HARBOR_ACCESS_CALENDAR=read (set by the worker from the owner's setting
+# access.calendar.write false) allows only the read commands; any value but empty/full is read only.
+if [[ -n ${HARBOR_ACCESS_CALENDAR:-} && ${HARBOR_ACCESS_CALENDAR} != full ]]; then
+  case ${1:-} in
+    calendars|events) ;;
+    *)
+      print -r -- '{"ok": false, "error": "refused", "access": "read", "message": "calendar is read only (the owner'\''s setting access.calendar.write)"}'
+      exit 4
+      ;;
+  esac
+fi
+helper=$HOME/agent-harbor/libexec/harbor-mac
+if [[ ! -x $helper ]]; then
+  print -r -- '{"ok": false, "error": "not_installed", "service": "cal", "message": "harbor-mac is not installed; needs the supervised setup session"}'
+  exit 3
+fi
+# Task 0132 (WP3 3.6b): `create` is an upsert (agent_harbor.mac_upsert): it reads the target first
+# and updates Shelly's own copy, or leaves the owner's item alone, instead of adding a duplicate.
+# Optional --key K (stable key, e.g. matter/12) ties the item to its subject.
+py=$HOME/agent-harbor/venv/bin/python
+if [[ ${1:-} == create && -x $py ]]; then
+  exec $py -I -m agent_harbor.worker.mac_upsert_cli cal "$@"
+fi
+exec $helper cal "$@"

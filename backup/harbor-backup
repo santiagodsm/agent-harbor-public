@@ -1,0 +1,206 @@
+#!/usr/bin/python3
+"""Encrypted backup of Agent Harbor coordinator state: a plain file, nothing is ever mounted.
+
+  harbor-backup --data-dir D --config-dir C --staging OUT --passphrase-file P
+                [--work-dir W] [--extra DIR ...] [--retention 14] [--prefix agent-harbor]
+
+Runs as miniowner on the mini (LaunchAgent com.agentharbor.backup through
+harbor-backup-nightly). Every step happens on the internal disk (--work-dir, default the system
+temp dir; --staging is the internal outbox), so a hung external drive can never stall it:
+
+1. consistent `sqlite3 .backup` of every *.sqlite in --data-dir (journal switched to DELETE so
+   the copy is self-contained), integrity_check on each copy;
+2. copy of --config-dir without secrets.env (or any *.env); copies of --extra dirs;
+   BACKUP_INFO.txt; ROWCOUNTS.txt (db<TAB>table<TAB>count); MANIFEST.txt (sha256 per file);
+   the manifest is asserted not to list any *.env file;
+3. tar.gz of that tree, encrypted with openssl (AES-256-CBC, PBKDF2 200000 iterations, salt;
+   passphrase read from the 0600 file, never argv) to <prefix>-YYYYMMDD-HHMM.tgz.enc.part;
+4. verification on the internal disk: decrypt, extract (regular files and dirs only), every
+   manifest hash and every database's integrity_check must pass; only then the file is renamed
+   into --staging with a .sha256 sidecar;
+5. retention: keeps the newest --retention backups of this format in --staging.
+
+Prints the final path. Exit non-zero on any failure (no partial file is left in --staging).
+Copying to /Volumes/HomeData is harbor-backup-nightly's job (with a timeout).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import os
+import shutil
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import harbor_backup_common as bc  # noqa: E402
+
+EXCLUDED_NAMES = {"secrets.env"}
+
+
+def excluded(name: str) -> bool:
+    return name in EXCLUDED_NAMES or name.endswith(".env")
+
+
+def copy_config(src: str, dest: str) -> None:
+    os.makedirs(dest, mode=0o700, exist_ok=True)
+    for dirpath, _dirs, files in os.walk(src):
+        rel = os.path.relpath(dirpath, src)
+        target = dest if rel == "." else os.path.join(dest, rel)
+        os.makedirs(target, mode=0o700, exist_ok=True)
+        for f in files:
+            if excluded(f):
+                bc.log("skip (secret): %s" % (f if rel == "." else os.path.join(rel, f)))
+                continue
+            shutil.copy2(os.path.join(dirpath, f), os.path.join(target, f))
+
+
+def backup_databases(data_dir: str, dest: str) -> int:
+    os.makedirs(dest, mode=0o700, exist_ok=True)
+    n = 0
+    for name in sorted(os.listdir(data_dir)):
+        if not name.endswith(".sqlite"):
+            continue
+        src = os.path.join(data_dir, name)
+        out = os.path.join(dest, name)
+        bc.run([bc.SQLITE3, src, ".backup '%s'" % out])
+        # A .backup copy of a WAL database keeps the WAL flag in its header; make the copy
+        # self-contained (rollback journal) so it opens read-only anywhere.
+        bc.run([bc.SQLITE3, out, "PRAGMA journal_mode=DELETE;"])
+        for suffix in ("-wal", "-shm"):
+            if os.path.exists(out + suffix):
+                os.remove(out + suffix)
+        integrity = bc.sqlite_integrity(out)
+        if integrity != "ok":
+            bc.die("integrity check failed for %s: %s" % (name, integrity))
+        bc.log("db   %s (integrity ok)" % name)
+        n += 1
+    return n
+
+
+def write_rowcounts(build: str) -> str:
+    """ROWCOUNTS.txt: `data/<db>.sqlite<TAB>table<TAB>count` per table of every copied database.
+    Written before the manifest so it is hashed with everything else."""
+    lines = []
+    for rel, full in bc.walk_files(build):
+        if not rel.endswith(".sqlite"):
+            continue
+        for table, count in bc.sqlite_row_counts(full):
+            if not count.isdigit():
+                bc.die("cannot count rows of %s in %s" % (table, rel))
+            lines.append("%s\t%s\t%s" % (rel, table, count))
+    path = os.path.join(build, "ROWCOUNTS.txt")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + ("\n" if lines else ""))
+    return path
+
+
+def prune(staging: str, prefix: str, retention: int) -> list:
+    backups = sorted(
+        f for f in os.listdir(staging)
+        if f.startswith(prefix + "-") and f.endswith(bc.ENC_SUFFIX)
+    )
+    removed = []
+    for old in backups[:-retention] if retention > 0 else []:
+        for f in (old, bc.stem(old) + ".sha256"):
+            p = os.path.join(staging, f)
+            if os.path.exists(p):
+                os.remove(p)
+                removed.append(f)
+    return removed
+
+
+def verify(enc: str, passphrase_file: str, work: str) -> list:
+    """Decrypt + extract + manifest + integrity, all under `work`. Returns the problems."""
+    tgz = os.path.join(work, "verify.tgz")
+    if not bc.decrypt_file(enc, tgz, passphrase_file):
+        return ["decryption failed"]
+    out = os.path.join(work, "verify")
+    bc.safe_extract_tgz(tgz, out)
+    ok, problems = bc.verify_manifest(out)
+    for rel, full in bc.walk_files(out):
+        if rel.endswith(".sqlite"):
+            integrity = bc.sqlite_integrity(full)
+            if integrity != "ok":
+                problems.append("integrity %s: %s" % (rel, integrity))
+    return problems
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--config-dir", required=True)
+    ap.add_argument("--staging", required=True, help="output folder (internal disk)")
+    ap.add_argument("--passphrase-file", required=True)
+    ap.add_argument("--work-dir", default=None, help="temp space on the internal disk")
+    ap.add_argument("--extra", action="append", default=[])
+    ap.add_argument("--retention", type=int, default=14)
+    ap.add_argument("--prefix", default="agent-harbor")
+    ap.add_argument("--now", help="override timestamp YYYYMMDD-HHMM (tests)")
+    a = ap.parse_args()
+
+    for d in (a.data_dir, a.config_dir, a.staging):
+        if not os.path.isdir(d):
+            bc.die("directory missing: %s" % d)
+    bc.read_passphrase(a.passphrase_file)  # fail early on an unsafe or empty file
+    stamp = a.now or dt.datetime.now().strftime("%Y%m%d-%H%M")
+    name = "%s-%s" % (a.prefix, stamp)
+    final = os.path.join(a.staging, name + bc.ENC_SUFFIX)
+    if os.path.exists(final):
+        bc.die("backup already exists: %s" % final)
+
+    if a.work_dir:
+        os.makedirs(a.work_dir, mode=0o700, exist_ok=True)
+    work = tempfile.mkdtemp(prefix="harbor-backup-", dir=a.work_dir)
+    part = final + ".part"
+    try:
+        build = os.path.join(work, "tree")
+        os.makedirs(build, mode=0o700)
+        ndb = backup_databases(a.data_dir, os.path.join(build, "data"))
+        if ndb == 0:
+            bc.log("WARNING: no *.sqlite files found in %s" % a.data_dir)
+        copy_config(a.config_dir, os.path.join(build, "config"))
+        for extra in a.extra:
+            if not os.path.isdir(extra):
+                bc.log("WARNING: extra dir missing, skipped: %s" % extra)
+                continue
+            shutil.copytree(extra, os.path.join(build, "extra", os.path.basename(extra.rstrip("/"))))
+        with open(os.path.join(build, "BACKUP_INFO.txt"), "w", encoding="utf-8") as fh:
+            fh.write("name=%s\ncreated=%s\nhost=%s\nformat=tgz+openssl-aes-256-cbc-pbkdf2-200000\n"
+                     % (name, dt.datetime.now().isoformat(), os.uname().nodename))
+        write_rowcounts(build)
+        manifest = bc.write_manifest(build)
+        with open(manifest, encoding="utf-8") as fh:
+            for line in fh:
+                rel = line.rstrip("\n").split("  ", 1)[1]
+                if excluded(os.path.basename(rel)):
+                    bc.die("refusing to back up a secrets file: %s" % rel)
+
+        tgz = os.path.join(work, name + ".tgz")
+        bc.make_tgz(build, tgz)
+        if os.path.exists(part):
+            os.remove(part)
+        bc.encrypt_file(tgz, part, a.passphrase_file)
+        os.remove(tgz)
+
+        problems = verify(part, a.passphrase_file, work)
+        if problems:
+            bc.die("verification failed: %s" % "; ".join(problems))
+        os.replace(part, final)
+        digest = bc.write_sidecar(final)
+
+        removed = prune(a.staging, a.prefix, a.retention)
+        bc.log("ok   %s (%d bytes, sha256 %s..., verified)"
+               % (os.path.basename(final), os.path.getsize(final), digest[:12]))
+        if removed:
+            bc.log("pruned %d old file(s): %s" % (len(removed), ", ".join(removed)))
+        print(final)
+        return 0
+    finally:
+        if os.path.exists(part):
+            os.remove(part)
+        shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

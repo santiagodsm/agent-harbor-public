@@ -1,0 +1,5 @@
+{
+  "_comment": "Template for ~/agent-harbor/config/harbor-mac-targets.json (task 0061, the design notes). Install with mode 0600, owned by the runtime user. Names must match an iCloud calendar / Reminders list exactly (a Google calendar with the same name never matches). default is used unless triage marks an item as clearly for the family. Missing or invalid file: harbor-mac refuses every calendar and Reminders write.",
+  "calendars": {"default": "Home", "family": "Family"},
+  "reminders": {"default": "Reminders", "family": "Family"}
+}

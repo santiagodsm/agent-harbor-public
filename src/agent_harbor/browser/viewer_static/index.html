@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=5">
+<meta name="referrer" content="no-referrer">
+<title>Browser</title>
+<link rel="stylesheet" href="/browser/static/viewer.css">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<script src="/browser/static/viewer.js" defer></script>
+</head>
+<body>
+<header id="bar">
+  <span id="url" title="current page (read only)"></span>
+  <span id="left"></span>
+  <span id="takeover-tools" hidden>
+    <button id="back" type="button">Back</button>
+    <button id="reload" type="button">Reload</button>
+    <button id="extend" type="button">+15 min</button>
+    <button id="handback" type="button" class="primary">Hand back</button>
+  </span>
+  <button id="close" type="button">Close</button>
+</header>
+<main id="stage">
+  <img id="screen" alt="the browser screen">
+  <p id="status">Connecting...</p>
+</main>
+<footer id="input" hidden>
+  <div id="scroll" title="drag up or down to scroll"></div>
+  <div class="row">
+    <input id="text" type="text" autocomplete="off" autocapitalize="off" spellcheck="false"
+           placeholder="type here, then Send">
+    <button id="send" type="button">Send</button>
+  </div>
+  <div class="row keys">
+    <button type="button" data-key="Enter">Enter</button>
+    <button type="button" data-key="Tab">Tab</button>
+    <button type="button" data-key="Backspace">Del</button>
+    <button type="button" data-key="ArrowLeft">&larr;</button>
+    <button type="button" data-key="ArrowUp">&uarr;</button>
+    <button type="button" data-key="ArrowDown">&darr;</button>
+    <button type="button" data-key="ArrowRight">&rarr;</button>
+  </div>
+</footer>
+</body>
+</html>

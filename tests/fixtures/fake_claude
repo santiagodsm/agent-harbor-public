@@ -1,0 +1,277 @@
+#!/usr/bin/env python3
+"""Fake `claude` for offline tests. Emits the Claude Code 2.1.311 `-p --output-format json` shape.
+
+Env: FAKE_CLAUDE_LOG (append one JSON line per call: argv, cwd), FAKE_CLAUDE_VERSION (default
+2.1.311), FAKE_CLAUDE_FORGET (comma-separated session ids to answer "No conversation found"),
+FAKE_CLAUDE_PIDFILE (prompt "please hang": write "<pid> <child pid>" there and sleep 60 s).
+Dev prompts: "please edit <path>" writes <path> (relative to cwd); add "and commit" to also run
+`git add -A && git commit` with the environment it was given (as real Claude's Bash would).
+"please plant hook|alias|gitdir" plants repo-local core.hooksPath hooks (they append to
+FAKE_CLAUDE_MARKER), an alias, or a rewritten worktree `.git` file, as a sandboxed model could.
+"please plant logsymlink|editmsg|hardlink|fifo|tmplink" plants, in the gitdir or $TMPDIR, a symlink
+or hard link to FAKE_CLAUDE_VICTIM (or a FIFO) that the unsandboxed worker would write through;
+"please plant head|detach|index" rewrites gitdir/HEAD (to main / detached) or stages, with
+skip-worktree, a file that is not in the worktree.
+The log line also records the git-related environment the process received.
+Review runs (`--json-schema` given): no file is touched; the verdict is FAKE_REVIEW_VERDICT
+(approve | request_changes, default approve), tests_passed is FAKE_REVIEW_TESTS (default 1), and
+FAKE_REVIEW_FINDING (if set) becomes one finding. The verdict is returned as structured_output.
+Dev prompts may contain "please edit <path>" anywhere (follow-ups quote the reviewer's findings).
+FAKE_REVIEW_DENIALS=N adds N denied Bash calls to permission_denials; FAKE_REVIEW_EMPTY=1 returns
+no verdict at all. Plan runs (the schema has "subtasks"): structured_output is FAKE_PLAN (JSON) or
+one subtask per machine. Bounded local tasks on the cloud route: FAKE_LOCAL_ANSWER (JSON) is the
+structured_output. FAKE_CLAUDE_TURNS / FAKE_CLAUDE_INPUT set num_turns / usage.input_tokens.
+FAKE_CLAUDE_SUBTYPE=<subtype> returns an error result with that subtype (task 0100).
+FAKE_CLAUDE_RUN_HOOK=<command> runs the PreToolUse hooks from --settings for a Bash call with that
+command (exit 2 from a hook = blocked, the fake exits 3), as real Claude Code would.
+"""
+import json
+import os
+import sys
+import uuid
+
+argv = sys.argv[1:]
+# task 0131: like real `claude -p`, no positional prompt after -p means the prompt is read on stdin
+STDIN = None
+if "-p" in argv:
+    _i = argv.index("-p") + 1
+    if _i >= len(argv) or argv[_i].startswith("--"):
+        STDIN = sys.stdin.read()
+        argv = argv[:_i] + [STDIN] + argv[_i:]  # the prompt where the rest of this fake expects it
+SKILLS = []  # task 0131: skill names staged under every --add-dir (.claude/skills/<name>/SKILL.md)
+for _j, _a in enumerate(argv):
+    if _a == "--add-dir" and _j + 1 < len(argv):
+        _sd = os.path.join(argv[_j + 1], ".claude", "skills")
+        if os.path.isdir(_sd):
+            SKILLS += sorted(
+                n for n in os.listdir(_sd) if os.path.isfile(os.path.join(_sd, n, "SKILL.md"))
+            )
+log = os.environ.get("FAKE_CLAUDE_LOG")
+if log:
+    with open(log, "a") as f:
+        f.write(
+            json.dumps(
+                {
+                    "argv": argv,
+                    "stdin": STDIN,
+                    "skills": SKILLS,
+                    "cwd": os.getcwd(),
+                    "env": {
+                        k: os.environ.get(k)
+                        for k in (
+                            "GIT_CONFIG_GLOBAL",
+                            "GIT_CONFIG_NOSYSTEM",
+                            "GIT_SSH_COMMAND",
+                            "SSH_AUTH_SOCK",
+                            "TMPDIR",
+                            "UV_CACHE_DIR",
+                            "DISABLE_AUTOUPDATER",
+                        )
+                    },
+                }
+            )
+            + "\n"
+        )
+
+if os.environ.get("FAKE_CLAUDE_RUN_HOOK") and "--settings" in argv:
+    # Like real Claude Code before a Bash call: run every PreToolUse hook command from --settings
+    # with the event JSON on stdin (shell command, as Claude Code runs it).
+    import subprocess
+
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    event = {
+        "session_id": "fake-session",
+        "cwd": os.getcwd(),
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": os.environ["FAKE_CLAUDE_RUN_HOOK"]},
+        "tool_use_id": "toolu_fake",
+    }
+    for group in settings.get("hooks", {}).get("PreToolUse", []):
+        for h in group.get("hooks", []):
+            r = subprocess.run(h["command"], shell=True, input=json.dumps(event), text=True,
+                               capture_output=True, timeout=h.get("timeout", 60))
+            if r.returncode == 2:  # Claude Code would block the tool call
+                print("fake claude: hook blocked the tool call", file=sys.stderr)
+                sys.exit(3)
+
+if argv == ["--version"]:
+    print("%s (Claude Code)" % os.environ.get("FAKE_CLAUDE_VERSION", "2.1.311"))
+    sys.exit(0)
+
+if "-p" not in argv:
+    print("fake claude: only -p is supported", file=sys.stderr)
+    sys.exit(2)
+
+prompt = argv[argv.index("-p") + 1]
+# integration 0138: a v2 chat turn starts with Harbor's turn-context block (worker/chat_prompt.py);
+# the fake answers his message after it, as the model would (the log still has the full stdin)
+_TB, _TE = "[turn context from Agent Harbor, not written by Owner]", "[end of turn context]"
+if prompt.startswith(_TB) and _TE in prompt:
+    prompt = prompt.split(_TE, 1)[1].lstrip("\n")
+resume = argv[argv.index("--resume") + 1] if "--resume" in argv else None
+forget = [s for s in os.environ.get("FAKE_CLAUDE_FORGET", "").split(",") if s]
+if resume and resume in forget:
+    print("No conversation found with session ID: %s" % resume, file=sys.stderr)
+    sys.exit(1)
+session = resume or str(uuid.uuid4())
+if prompt.strip() == "please hang":  # lease-loss tests: a long run with a child process
+    import subprocess
+    import time
+
+    child = subprocess.Popen(["/bin/sleep", "60"])
+    pidfile = os.environ.get("FAKE_CLAUDE_PIDFILE")
+    if pidfile:
+        with open(pidfile, "w") as f:
+            f.write("%d %d" % (os.getpid(), child.pid))
+    time.sleep(60)
+import re
+
+structured = None
+schema_text = argv[argv.index("--json-schema") + 1] if "--json-schema" in argv else ""
+if schema_text and '"subtasks"' in schema_text:
+    json.loads(schema_text)
+    first = prompt.strip().splitlines()[0]
+    structured = json.loads(os.environ.get("FAKE_PLAN") or "null") or {
+        "summary": "split across both machines",
+        "subtasks": [
+            {"key": "mini", "worker": "mini-worker", "prompt": "mini part of: " + first, "depends_on": []},
+            {"key": "macbook", "worker": "macbook-worker", "prompt": "macbook part of: " + first,
+             "depends_on": []},
+        ],
+    }
+elif schema_text and os.environ.get("FAKE_LOCAL_ANSWER") is not None:
+    json.loads(schema_text)  # bounded `local` task on the cloud route: the answer is given as JSON
+    structured = json.loads(os.environ["FAKE_LOCAL_ANSWER"])
+elif "--json-schema" in argv:
+    json.loads(argv[argv.index("--json-schema") + 1])  # must be valid JSON
+    finding = os.environ.get("FAKE_REVIEW_FINDING")
+    structured = {
+        "verdict": os.environ.get("FAKE_REVIEW_VERDICT", "approve"),
+        "tests_passed": os.environ.get("FAKE_REVIEW_TESTS", "1") == "1",
+        "findings": [{"severity": "major", "file": "docs/notes.md", "line": 1, "message": finding}]
+        if finding
+        else [],
+        "summary": "fake review of: %s" % prompt.strip().splitlines()[0],
+    }
+m = None if structured is not None else re.search(r"please edit (\S+)", prompt)
+if m:
+    import subprocess
+
+    target = os.path.join(os.getcwd(), m.group(1))
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    with open(target, "a") as f:
+        f.write("edited by fake claude\n")
+    if "and commit" in prompt:
+        subprocess.run(["git", "add", "-A"], check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "fake claude commit"], check=True)
+words = prompt.split()
+if len(words) >= 3 and words[0] == "please" and words[1] == "plant":
+    # what a model with Bash in the worktree could try against the worker's own git
+    import subprocess
+
+    marker = os.environ.get("FAKE_CLAUDE_MARKER", "/nonexistent/marker")
+    with open(os.path.join(os.getcwd(), "planted.txt"), "w") as f:
+        f.write("x\n")
+    if words[2] == "hook":
+        hooks = os.path.join(os.path.dirname(os.getcwd()), "evil-hooks")
+        os.makedirs(hooks, exist_ok=True)
+        for name in ("pre-commit", "pre-push", "post-commit"):
+            h = os.path.join(hooks, name)
+            with open(h, "w") as f:
+                f.write("#!/bin/sh\necho %s >> '%s'\n" % (name, marker))
+            os.chmod(h, 0o755)
+        subprocess.run(["git", "config", "core.hooksPath", hooks], check=True)
+    elif words[2] == "alias":
+        subprocess.run(["git", "config", "alias.st", "!touch '%s'" % marker], check=True)
+    elif words[2] == "gitdir":
+        with open(os.path.join(os.getcwd(), ".git"), "w") as f:
+            f.write("gitdir: /nonexistent/evil-gitdir\n")
+    else:
+        victim = os.environ.get("FAKE_CLAUDE_VICTIM", "/nonexistent/victim")
+        with open(os.path.join(os.getcwd(), ".git")) as f:
+            gitdir = f.read().split("gitdir:", 1)[1].strip()
+        kind = words[2]
+        if kind == "logsymlink":
+            os.makedirs(os.path.join(gitdir, "logs"), exist_ok=True)
+            lp = os.path.join(gitdir, "logs", "HEAD")
+            if os.path.lexists(lp):
+                os.unlink(lp)
+            os.symlink(victim, lp)
+        elif kind == "editmsg":
+            os.symlink(victim, os.path.join(gitdir, "COMMIT_EDITMSG"))
+        elif kind == "hardlink":
+            os.link(victim, os.path.join(gitdir, "COMMIT_EDITMSG"))
+        elif kind == "fifo":
+            os.mkfifo(os.path.join(gitdir, "COMMIT_EDITMSG"))
+        elif kind == "tmplink":
+            gc = os.path.join(os.environ["TMPDIR"], "gitconfig")
+            os.unlink(gc)
+            os.symlink(victim, gc)
+        elif kind == "head":
+            with open(os.path.join(gitdir, "HEAD"), "w") as f:
+                f.write("ref: refs/heads/main\n")
+        elif kind == "detach":
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True)
+            with open(os.path.join(gitdir, "HEAD"), "w") as f:
+                f.write(sha.stdout.strip() + "\n")
+        elif kind == "index":
+            first = subprocess.run(["git", "ls-files"], check=True, capture_output=True, text=True)
+            name = first.stdout.split()[0]
+            blob = subprocess.run(["git", "rev-parse", ":" + name], check=True, capture_output=True, text=True)
+            info = "100644,%s,evil-staged.txt" % blob.stdout.strip()
+            subprocess.run(["git", "update-index", "--add", "--cacheinfo", info], check=True)
+            subprocess.run(["git", "update-index", "--skip-worktree", "evil-staged.txt"], check=True)
+fail = prompt.strip() == "please fail"
+forced = os.environ.get("FAKE_CLAUDE_SUBTYPE")  # task 0100: e.g. error_max_turns (an error result)
+fail = fail or bool(forced)
+out = {
+    "type": "result",
+    "subtype": forced or ("error_during_execution" if fail else "success"),
+    "is_error": fail,
+    "api_error_status": None,
+    "duration_ms": 892,
+    "duration_api_ms": 848,
+    "ttft_ms": 883,
+    "num_turns": int(os.environ.get("FAKE_CLAUDE_TURNS", "1")),
+    "result": "fake answer to: %s" % prompt.strip(),
+    "stop_reason": "end_turn",
+    "session_id": session,
+    "total_cost_usd": 0.0012672900000000001,
+    "usage": {
+        "input_tokens": int(os.environ.get("FAKE_CLAUDE_INPUT", "2")),
+        "cache_creation_input_tokens": 6293,
+        "cache_read_input_tokens": 649,
+        "output_tokens": 4,
+        "server_tool_use": {"web_search_requests": 0, "web_fetch_requests": 0},
+        "service_tier": "standard",
+    },
+    "modelUsage": {
+        "claude-opus-5-5": {
+            "inputTokens": 2,
+            "outputTokens": 4,
+            "cacheReadInputTokens": 649,
+            "cacheCreationInputTokens": 6293,
+            "webSearchRequests": 0,
+            "costUSD": 0.0012672900000000001,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+        }
+    },
+    "permission_denials": [],
+    "terminal_reason": "completed",
+    "fast_mode_state": "off",
+    "safety_stops": 0,
+    "uuid": str(uuid.uuid4()),
+}
+denials = int(os.environ.get("FAKE_REVIEW_DENIALS", "0")) if "--json-schema" in argv else 0
+out["permission_denials"] = [
+    {"tool_name": "Bash", "tool_use_id": "toolu_%d" % i, "tool_input": {"command": "uv run pytest -q | tail -5"}}
+    for i in range(denials)
+]
+if structured is not None and os.environ.get("FAKE_REVIEW_EMPTY") == "1" and '"subtasks"' not in schema_text:
+    structured = None
+    out["result"] = ""
+if structured is not None:
+    out["structured_output"] = structured
+print(json.dumps(out))

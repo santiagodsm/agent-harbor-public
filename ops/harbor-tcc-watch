@@ -1,0 +1,311 @@
+#!/usr/bin/python3
+"""Alert when macOS shows a privacy (TCC) prompt on the headless Mac mini. Read-only.
+
+  harbor-tcc-watch [--app-root DIR] [--window 2m] [--cooldown-hours 6] [--dry-run]
+
+Why (incident 2026-10-26): a process without Full Disk Access touched /Volumes/HomeData, tccd
+showed a "removable volume" prompt nobody could see or answer, and every later HomeData access
+hung until reboot. The prompt is visible in the unified log as AUTHREQ_PROMPTING.
+
+Runs every 60 s from the LaunchAgent com.agentharbor.tcc-watch (miniowner, gui domain):
+1. `log show --last <window> --style ndjson --predicate
+    'process == "tccd" AND eventMessage CONTAINS "AUTHREQ_PROMPTING"'` (time-limited);
+2. each event -> key = service + requesting binary (the `Sub:{...}` path; pids ignored);
+3. a key not alerted within --cooldown-hours -> an Agent Harbor incident (task 0038): when the
+   coordinator's /healthz says "ok": true and "incidents" >= 1, one JSON file goes to the incident
+   spool (<app-root>/spool/incidents, `.tmp-*` then rename) and the coordinator posts it in the
+   Telegram topic "Selfheal" (service tcc_prompt; repeats dedupe into one incident). Otherwise, as
+   before: Pushover (Claude app, priority 1; Keychain items pushover-claude-token /
+   pushover-user-key) and a Telegram message to the owner's private chat (bot token from
+   <app-root>/config/secrets.env), plus the spool file with "pushover": true when the spool
+   directory exists. Tokens go to curl on stdin, never argv/logs;
+4. state in <app-root>/state/tcc-watch.json (0600): last alert per key. An alert whose Pushover
+   send failed is kept as pending and retried on the next run.
+
+It only reads the log, the Keychain and secrets.env, and writes its own state file and spool files.
+Python 3.9 standard library (/usr/bin/python3). Every external program is overridable for tests:
+HARBOR_LOG_BIN, HARBOR_SECURITY_BIN, HARBOR_CURL; also HARBOR_HEALTHZ (URL) and
+HARBOR_INCIDENT_SPOOL (directory).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.request
+
+PROG = "harbor-tcc-watch"
+PREDICATE = 'process == "tccd" AND eventMessage CONTAINS "AUTHREQ_PROMPTING"'
+TELEGRAM_CHAT_ID = "1000000001"  # the owner's private chat with the bot (the authorized user id)
+SERVICE_RE = re.compile(r"service=([A-Za-z0-9_]+)")
+SUBJECT_RE = re.compile(r"Sub:\{([^}]*)\}")
+# Agent Harbor incident spool (the design notes and 16). Same file format as selfheal's
+# notify(); the coordinator reads it only when its /healthz advertises "incidents" >= 1.
+HEALTHZ = "http://127.0.0.1:8740/healthz"
+INCIDENT_SERVICE = "tcc_prompt"  # dedupe key: every TCC prompt joins one open incident
+INCIDENT_SOURCE = "tcc-watch"
+ALERT_TITLE = "Mac mini: privacy prompt"
+FRIENDLY = {
+    "kTCCServiceSystemPolicyRemovableVolumes": "removable volumes (HomeData)",
+    "kTCCServiceSystemPolicyAllFiles": "Full Disk Access",
+    "kTCCServiceSystemPolicyNetworkVolumes": "network volumes",
+    "kTCCServiceSystemPolicyDocumentsFolder": "Documents folder",
+    "kTCCServiceSystemPolicyDownloadsFolder": "Downloads folder",
+    "kTCCServiceSystemPolicyDesktopFolder": "Desktop folder",
+}
+
+
+def log(msg: str) -> None:
+    sys.stdout.write("%s %s: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), PROG, msg))
+    sys.stdout.flush()
+
+
+def bins():
+    return {
+        "log": os.environ.get("HARBOR_LOG_BIN", "/usr/bin/log"),
+        "security": os.environ.get("HARBOR_SECURITY_BIN", "/usr/bin/security"),
+        "curl": os.environ.get("HARBOR_CURL", "/usr/bin/curl"),
+    }
+
+
+def read_events(window: str, timeout: float = 45.0):
+    """Parsed log events, or None if `log show` failed or timed out."""
+    cmd = [bins()["log"], "show", "--last", window, "--style", "ndjson", "--predicate", PREDICATE]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log("log show failed: %s" % type(e).__name__)
+        return None
+    if proc.returncode != 0:
+        log("log show exited %d" % proc.returncode)
+        return None
+    events = []
+    for line in proc.stdout.decode(errors="replace").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        msg = ev.get("eventMessage") or ""
+        if "AUTHREQ_PROMPTING" in msg:
+            events.append({"timestamp": ev.get("timestamp", ""), "message": msg})
+    return events
+
+
+def event_key(message: str):
+    service = SERVICE_RE.search(message)
+    subject = SUBJECT_RE.search(message)
+    s = service.group(1) if service else "unknown-service"
+    who = subject.group(1) if subject else re.sub(r"\d+", "#", message)[:200]
+    return "%s|%s" % (s, who), s, who
+
+
+def load_state(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            data.setdefault("alerted", {})
+            data.setdefault("pending", {})
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"alerted": {}, "pending": {}}
+
+
+def save_state(path: str, state: dict) -> None:
+    d = os.path.dirname(path)
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def keychain(item: str) -> str:
+    try:
+        proc = subprocess.run([bins()["security"], "find-generic-password", "-s", item, "-w"],
+                              capture_output=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout.decode(errors="replace").strip() if proc.returncode == 0 else ""
+
+
+def env_value(path: str, key: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if line.startswith(key + "="):
+                    return line.split("=", 1)[1].strip().strip("'\"")
+    except OSError:
+        pass
+    return ""
+
+
+def cfg_quote(value: str) -> str:
+    """A curl config-file string (double-quoted, backslash escapes)."""
+    return '"%s"' % value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def curl(config: str) -> bool:
+    try:
+        proc = subprocess.run([bins()["curl"], "-s", "-m", "15", "-K", "-"], input=config.encode(),
+                              capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    # Pushover answers {"status":1,...}, Telegram {"ok":true,...}
+    return proc.returncode == 0 and (b'"status":1' in proc.stdout or b'"ok":true' in proc.stdout)
+
+
+def send_pushover(title: str, message: str) -> bool:
+    token, user = keychain("pushover-claude-token"), keychain("pushover-user-key")
+    if not token or not user:
+        log("alert NOT sent: Pushover keys not in the Keychain")
+        return False
+    cfg = "\n".join([
+        "form-string = %s" % cfg_quote("token=" + token),
+        "form-string = %s" % cfg_quote("user=" + user),
+        "form-string = %s" % cfg_quote("title=" + title),
+        "form-string = %s" % cfg_quote("message=" + message),
+        "form-string = %s" % cfg_quote("priority=1"),
+        "url = %s" % cfg_quote("https://api.pushover.net/1/messages.json"),
+    ]) + "\n"
+    return curl(cfg)
+
+
+def send_telegram(secrets: str, message: str) -> bool:
+    token = env_value(secrets, "TELEGRAM_BOT_TOKEN")
+    if not token:
+        return False
+    cfg = "\n".join([
+        "url = %s" % cfg_quote("https://api.telegram.org/bot%s/sendMessage" % token),
+        "data = %s" % cfg_quote("chat_id=" + TELEGRAM_CHAT_ID),
+        "data-urlencode = %s" % cfg_quote("text=" + message),
+    ]) + "\n"
+    return curl(cfg)
+
+
+def harbor_up() -> bool:
+    """True when the coordinator answers /healthz with "ok": true and "incidents" >= 1 (3 s limit).
+    An older coordinator (rollback) lacks "incidents" and counts as down: then Pushover as before."""
+    url = os.environ.get("HARBOR_HEALTHZ", HEALTHZ)
+    try:
+        with urllib.request.urlopen(url, timeout=3) as r:  # noqa: S310 (localhost, or file:// in tests)
+            data = json.loads(r.read(4096).decode("utf-8", "replace"))
+    except Exception:  # any failure means "down"; never let it stop the alert
+        return False
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return False
+    n = data.get("incidents")
+    return isinstance(n, int) and not isinstance(n, bool) and n >= 1
+
+
+def spool_incident(spool: str, title: str, message: str, pushover: bool) -> bool:
+    """Write one incident file (temp name, then rename, so the reader never sees half a file).
+    Only into an existing directory: the coordinator that reads it creates it. False on any error."""
+    if not os.path.isdir(spool) or os.path.islink(spool):
+        return False
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    eid = "%s-%s-%d-%s" % (stamp, INCIDENT_SERVICE, os.getpid(), os.urandom(3).hex())
+    doc = {
+        "v": 1, "id": eid, "source": INCIDENT_SOURCE, "service": INCIDENT_SERVICE,
+        "severity": "critical", "priority": 1, "title": title, "message": message[:4000],
+        "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "check": "", "fix": "",
+        "pushover": bool(pushover),
+    }
+    tmp = os.path.join(spool, ".tmp-%s.json" % eid)
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        os.replace(tmp, os.path.join(spool, "%s.json" % eid))
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def describe(service: str, who: str) -> str:
+    name = FRIENDLY.get(service, service)
+    return ("macOS is showing a privacy prompt on the Mac mini that nobody can answer: %s wants "
+            "access to %s. Until it is resolved, access to the external drive may hang. Fix: give "
+            "that program Full Disk Access (System Settings > Privacy & Security), or stop it."
+            % (who, name))
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog=PROG)
+    ap.add_argument("--app-root", default=os.path.expanduser("~/agent-harbor"))
+    ap.add_argument("--window", default="2m")
+    ap.add_argument("--cooldown-hours", type=float, default=6.0)
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(argv)
+    state_path = os.path.join(a.app_root, "state", "tcc-watch.json")
+    secrets = os.path.join(a.app_root, "config", "secrets.env")
+    spool = os.environ.get("HARBOR_INCIDENT_SPOOL") or os.path.join(a.app_root, "spool", "incidents")
+
+    events = read_events(a.window)
+    if events is None:
+        return 1
+    state = load_state(state_path)
+    now = time.time()
+    cooldown = a.cooldown_hours * 3600
+    for ev in events:
+        key, service, who = event_key(ev["message"])
+        last = state["alerted"].get(key)
+        if (last is not None and now - float(last) < cooldown) or key in state["pending"]:
+            continue
+        state["pending"][key] = {"service": service, "who": who, "first_seen": ev["timestamp"]}
+        log("TCC prompt: %s for %s (at %s)" % (service, who, ev["timestamp"]))
+    if not events:
+        log("no TCC prompts in the last %s" % a.window)
+
+    up = None  # /healthz is asked at most once per run, and only when there is something to send
+    for key in sorted(state["pending"]):
+        p = state["pending"][key]
+        text = describe(p["service"], p["who"])
+        if a.dry_run:
+            log("dry run, would alert: %s" % text)
+            continue
+        if up is None:
+            up = harbor_up()
+        if up and spool_incident(spool, ALERT_TITLE, text, pushover=False):
+            # the coordinator posts it in the Selfheal topic (and sends Pushover itself if
+            # Telegram fails); no Pushover and no direct Telegram message from here
+            log("alert -> Telegram (Agent Harbor incident spool): %s" % key)
+            state["alerted"][key] = now
+            del state["pending"][key]
+            continue
+        if up:
+            log("WARN incident spool write failed, using Pushover: %s" % key)
+        if send_pushover(ALERT_TITLE, text):
+            log("alert sent: %s" % key)
+            state["alerted"][key] = now
+            del state["pending"][key]
+            # still spooled (best effort): shows up in Telegram later, marked as sent by Pushover
+            spool_incident(spool, ALERT_TITLE, text, pushover=True)
+            if not send_telegram(secrets, "Alert (Mac mini): " + text):
+                log("Telegram copy not sent (Pushover was)")
+        else:
+            log("alert NOT sent, will retry: %s" % key)
+    # forget keys long past their cooldown so the file stays small
+    state["alerted"] = {k: v for k, v in state["alerted"].items() if now - float(v) < 7 * 86400}
+    if not a.dry_run:
+        save_state(state_path, state)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

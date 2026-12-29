@@ -1,0 +1,11 @@
+{
+  "name": "_template-cli",
+  "description": "Template (ignored: directories starting with _ are skipped). Copy to tools/<name>/, put executables in bin/.",
+  "version": "0.1.0",
+  "type": "cli",
+  "enabled": false,
+  "agents": ["shelly"],
+  "scopes": ["personal", "project:*"],
+  "secrets": [],
+  "cli": {"path": "bin"}
+}

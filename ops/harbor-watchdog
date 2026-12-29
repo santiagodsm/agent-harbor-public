@@ -1,0 +1,613 @@
+#!/usr/bin/python3
+"""Agent Harbor watchdog: checks the system from one machine and alerts through Pushover.
+
+  harbor-watchdog --role mini|macbook [--dry-run] [--state-dir D] [--config F]
+
+Runs every 10 minutes from launchd on the MacBook (com.agentharbor.watchdog, as owner).
+Standard library only, Python 3.9. WP1 (2026-10-26): the mini's LaunchDaemon (as harbor) is
+retired; on the mini, selfheal (~/selfheal) watches the Agent Harbor LaunchAgents. The mini role
+is kept for manual runs as miniowner (`--role mini --dry-run`) with the new layout: it never
+probes /Volumes/HomeData (backup age comes from the internal outbox) and needs nothing of harbor's.
+
+Checks (the design notes has the thresholds and the reasoning):
+  coordinator  GET <url>/healthz answers JSON {"ok": true}
+  gateway      mini: TCP 127.0.0.1:22 accepts (and harbor-shell is executable, if configured);
+               macbook: `git ls-remote harbor@mini:agent-harbor HEAD` succeeds (read-only)
+  worker       macbook: launchctl shows the worker LaunchAgent running;
+               mini: `ps` shows the worker process of user miniowner
+  backup       newest nightly backup is younger than 26 h (mini: the internal outbox, plus the
+               external volume mount check only if `volume` is configured; macbook: the
+               newest backup recorded by harbor-backup-pull, iCloud is never listed)
+  pull         macbook only: the hourly iCloud pull succeeded within 3 h (state last_success)
+  disk         each configured volume is below 90 % used
+
+Alerting is Pushover only, because Telegram goes through the coordinator that may be down.
+One message (priority 1) when checks start failing or a new check fails, repeated at most every
+6 h while failing, and one "recovered" message (priority -1). Tokens come from the Keychain
+(both roles by default; a 0600 pushover.env owned by the running user can be configured);
+they are passed to curl as a config on stdin (`-K -`), never in argv, and never logged.
+--dry-run reads no secret, sends nothing and does not change the alert state.
+Exit 0 when every check passes, 1 otherwise.
+
+--config F: a JSON object whose keys override the role defaults below (used by tests and for
+local tweaks). Every probe goes through the Probes class so tests can inject fakes.
+"""
+from __future__ import annotations
+
+import argparse
+import errno
+import fcntl
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+
+PROG = "harbor-watchdog"
+SAFE_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+PUSHOVER_URL = "https://api.pushover.net/1/messages.json"
+IMAGE_RE = re.compile(r"^agent-harbor-(\d{8})-(\d{4})\.(?:tgz\.enc|dmg)$")
+
+WORKER_PATTERNS = [
+    r"^\S*/worker-venv/bin/(python3?\s+\S*/worker-venv/bin/)?agent-harbor\s+worker(\s|$)",
+    r"^\S*python[0-9.]*\s+-m\s+agent_harbor\s+worker(\s|$)",
+    r"^\S*/agent-harbor/venv/bin/python[0-9.]*\s+-m\s+agent_harbor\.cli\s+worker(\s|$)",  # WP1
+]
+
+COMMON = {
+    "checks": ["coordinator", "gateway", "worker", "backup", "disk"],
+    "backup_max_age_hours": 26,
+    "pull_max_age_hours": 3,
+    "disk_max_used_percent": 90,
+    "alert_repeat_hours": 6,
+    "http_timeout": 5,
+    "command_timeout": 30,
+    "bins": {
+        "git": "/usr/bin/git",
+        "launchctl": "/bin/launchctl",
+        "ps": "/bin/ps",
+        "security": "/usr/bin/security",
+        "curl": "/usr/bin/curl",
+    },
+    "pushover_url": PUSHOVER_URL,
+}
+
+ROLE_DEFAULTS = {
+    "mini": {  # WP1: runs as miniowner by hand; never touches HomeData (it could hang)
+        "machine": "the Mac mini",
+        "state_dir": "/Users/miniowner/agent-harbor/state",
+        "healthz_url": "http://127.0.0.1:8740/healthz",
+        "ssh_host": "127.0.0.1",
+        "ssh_port": 22,
+        "harbor_shell": None,  # harbor's bin is not readable by miniowner
+        "worker_user": "miniowner",
+        "worker_patterns": WORKER_PATTERNS,
+        "volume": None,
+        "volume_must_be_mount": True,
+        "backup_staging": "/Users/miniowner/agent-harbor/backups/outbox",
+        "disks": ["/System/Volumes/Data"],
+        "pushover": {"source": "keychain", "token_item": "pushover-claude-token",
+                     "user_item": "pushover-user-key"},
+    },
+    "macbook": {
+        "machine": "the MacBook",
+        "checks": ["coordinator", "gateway", "worker", "backup", "pull", "disk"],
+        "state_dir": "~/agent-system/state",
+        "healthz_url": "http://100.64.0.10:8740/healthz",
+        "git_remote": "harbor@mini:agent-harbor",
+        "git_identity": "~/.ssh/agent-harbor-worker",
+        "launchd_label": "com.agentharbor.worker",
+        "pull_state": "~/agent-system/state/backup-pull.json",
+        "disks": ["/System/Volumes/Data"],
+        "pushover": {"source": "keychain", "token_item": "pushover-claude-token",
+                     "user_item": "pushover-user-key"},
+    },
+}
+
+LABELS = {
+    "coordinator": "coordinator",
+    "gateway": "Git gateway",
+    "worker": "worker",
+    "backup": "nightly backup",
+    "pull": "iCloud backup copy",
+    "disk": "disk space",
+}
+
+
+def log(msg: str) -> None:
+    sys.stdout.write("%s %s: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), PROG, msg))
+    sys.stdout.flush()
+
+
+def load_config(role: str, path=None) -> dict:
+    cfg = json.loads(json.dumps(COMMON))
+    cfg.update(json.loads(json.dumps(ROLE_DEFAULTS[role])))
+    cfg["role"] = role
+    if path:
+        with open(path, encoding="utf-8") as fh:
+            extra = json.load(fh)
+        if not isinstance(extra, dict):
+            raise ValueError("config must be a JSON object")
+        bins = dict(cfg["bins"])
+        bins.update(extra.pop("bins", {}) or {})
+        cfg.update(extra)
+        cfg["bins"] = bins
+    return cfg
+
+
+# --- probes (everything that touches the machine; tests replace this) ---------------------------
+
+class Probes:
+    def now(self) -> float:
+        return time.time()
+
+    def http_get(self, url: str, timeout: float):
+        """Return (status, body bytes). Raises OSError / ValueError on failure."""
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(url, timeout=timeout) as resp:
+            return resp.status, resp.read(65536)
+
+    def tcp_connect(self, host: str, port: int, timeout: float) -> bool:
+        try:
+            with socket.create_connection((host, port), timeout=timeout):
+                return True
+        except OSError:
+            return False
+
+    def run(self, argv, timeout: float, env=None, input_bytes=None):
+        """Return (returncode, stdout text). returncode None means it could not run / timed out."""
+        try:
+            proc = subprocess.run(argv, input=input_bytes, capture_output=True, timeout=timeout,
+                                  env=env if env is not None else {"PATH": SAFE_PATH})
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return None, str(getattr(e, "strerror", None) or type(e).__name__)
+        return proc.returncode, proc.stdout.decode("utf-8", "replace")
+
+    def isdir(self, path: str) -> bool:
+        return os.path.isdir(path)
+
+    def ismount(self, path: str) -> bool:
+        return os.path.ismount(path)
+
+    def is_executable(self, path: str) -> bool:
+        return os.path.isfile(path) and os.access(path, os.X_OK)
+
+    def listdir(self, path: str):
+        return os.listdir(path)
+
+    def read_text(self, path: str) -> str:
+        with open(path, encoding="utf-8") as fh:
+            return fh.read()
+
+    def disk_used_percent(self, path: str) -> float:
+        st = os.statvfs(path)
+        used = (st.f_blocks - st.f_bfree) * st.f_frsize
+        avail = st.f_bavail * st.f_frsize
+        total = used + avail
+        return 100.0 * used / total if total else 100.0
+
+    def uid(self) -> int:
+        return os.getuid()
+
+    def stat(self, path: str):
+        return os.stat(path)
+
+
+# --- checks: each returns (ok, detail) ----------------------------------------------------------
+
+def check_coordinator(cfg, p):
+    url = cfg["healthz_url"]
+    try:
+        status, body = p.http_get(url, cfg["http_timeout"])
+    except Exception as e:  # urllib raises many types; all mean "down"
+        reason = getattr(e, "reason", None) or e
+        return False, "%s not answering (%s)" % (url, reason)
+    if status != 200:
+        return False, "%s answered HTTP %s" % (url, status)
+    try:
+        data = json.loads(body.decode("utf-8", "replace"))
+    except ValueError:
+        return False, "%s answered something that is not JSON" % url
+    if not isinstance(data, dict) or data.get("ok") is not True:
+        return False, "%s says it is not healthy" % url
+    return True, "%s ok" % url
+
+
+def check_gateway(cfg, p):
+    if cfg["role"] == "mini":
+        host, port = cfg["ssh_host"], int(cfg["ssh_port"])
+        if not p.tcp_connect(host, port, cfg["http_timeout"]):
+            return False, "ssh on %s:%d refuses connections" % (host, port)
+        shell = cfg.get("harbor_shell")
+        if not shell:
+            return True, "ssh %s:%d accepts" % (host, port)
+        if not p.is_executable(shell):
+            return False, "%s missing or not executable" % shell
+        return True, "ssh %s:%d accepts, %s executable" % (host, port, shell)
+    remote = cfg["git_remote"]
+    ident = os.path.expanduser(cfg["git_identity"])
+    env = {
+        "PATH": SAFE_PATH,
+        "HOME": os.path.expanduser("~"),
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_SSH_COMMAND": "ssh -i %s -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=10"
+                           % ident,
+    }
+    rc, out = p.run([cfg["bins"]["git"], "ls-remote", remote, "HEAD"], cfg["command_timeout"], env=env)
+    if rc is None:
+        return False, "git ls-remote %s could not run (%s)" % (remote, out)
+    if rc != 0:
+        return False, "git ls-remote %s failed (exit %d)" % (remote, rc)
+    return True, "git ls-remote %s ok" % remote
+
+
+def check_worker(cfg, p):
+    t = cfg["command_timeout"]
+    if cfg["role"] == "macbook":
+        label = cfg["launchd_label"]
+        target = "gui/%d/%s" % (p.uid(), label)
+        rc, out = p.run([cfg["bins"]["launchctl"], "print", target], t)
+        if rc != 0:
+            return False, "%s is not loaded in launchd" % label
+        m = re.search(r"^\s*state = (\S+)", out, re.M)
+        state = m.group(1) if m else "unknown"
+        if state != "running":
+            return False, "%s state is %s" % (label, state)
+        return True, "%s running" % label
+    user = cfg["worker_user"]
+    pats = [re.compile(x) for x in cfg["worker_patterns"]]
+    rc, out = p.run([cfg["bins"]["ps"], "-axo", "user=,command="], t)
+    if rc != 0:
+        return False, "ps failed"
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) == 2 and parts[0] == user and any(x.search(parts[1]) for x in pats):
+            return True, "worker process of %s running" % user
+    return False, "no worker process of %s" % user
+
+
+def image_epoch(name: str):
+    m = IMAGE_RE.match(name)
+    if not m:
+        return None
+    try:
+        return time.mktime(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M"))  # local time
+    except ValueError:
+        return None
+
+
+def _age_verdict(cfg, p, names, where):
+    stamped = sorted((e, n) for n in names for e in [image_epoch(n)] if e is not None)
+    if not stamped:
+        return False, "no backup image found in %s" % where
+    epoch, name = stamped[-1]
+    hours = (p.now() - epoch) / 3600.0
+    limit = float(cfg["backup_max_age_hours"])
+    if hours > limit:
+        return False, "newest image %s is %.1f h old (limit %g h)" % (name, hours, limit)
+    return True, "newest image %s is %.1f h old" % (name, hours)
+
+
+def check_backup(cfg, p):
+    if cfg["role"] == "mini":
+        vol, staging = cfg.get("volume"), cfg["backup_staging"]
+        if vol and (not p.isdir(vol) or (cfg.get("volume_must_be_mount", True) and not p.ismount(vol))):
+            return False, "external volume %s is not mounted" % vol
+        try:
+            names = p.listdir(staging)
+        except OSError as e:
+            return False, "cannot read %s (%s)" % (staging, e.strerror or e)
+        return _age_verdict(cfg, p, names, staging)
+    path = os.path.expanduser(cfg["pull_state"])
+    try:
+        files = json.loads(p.read_text(path)).get("files") or {}
+    except (OSError, ValueError, AttributeError) as e:
+        return False, "cannot read pull state %s (%s)" % (path, getattr(e, "strerror", None) or e)
+    names = [n for n, e in files.items() if isinstance(e, dict) and e.get("status") == "ok"]
+    return _age_verdict(cfg, p, names, "the pull state")
+
+
+def _iso_epoch(value):
+    import datetime as dt
+    try:
+        d = dt.datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=dt.timezone.utc)
+    return d.timestamp()
+
+
+def check_pull(cfg, p):
+    path = os.path.expanduser(cfg["pull_state"])
+    try:
+        data = json.loads(p.read_text(path))
+    except (OSError, ValueError) as e:
+        return False, "cannot read pull state %s (%s)" % (path, getattr(e, "strerror", None) or e)
+    if not isinstance(data, dict):
+        return False, "pull state %s is not an object" % path
+    success = data.get("last_success") or {}
+    last = data.get("last_run") or {}
+    at = _iso_epoch(success.get("at")) if isinstance(success, dict) else None
+    if at is None:
+        return False, "no successful pull recorded yet"
+    hours = (p.now() - at) / 3600.0
+    limit = float(cfg["pull_max_age_hours"])
+    if hours > limit:
+        extra = ""
+        if isinstance(last, dict) and last.get("ok") is False:
+            extra = "; last run %s failed (%s)" % (last.get("at"), last.get("reason") or
+                                                  "%s failed download(s)" % last.get("failed", "?"))
+        return False, "last successful pull was %.1f h ago (limit %g h)%s" % (hours, limit, extra)
+    return True, "last successful pull %.1f h ago" % hours
+
+
+def check_disk(cfg, p):
+    limit = float(cfg["disk_max_used_percent"])
+    bad, good = [], []
+    for path in cfg["disks"]:
+        if not p.isdir(path):
+            bad.append("%s is not mounted" % path)
+            continue
+        try:
+            pct = p.disk_used_percent(path)
+        except OSError as e:
+            bad.append("%s unreadable (%s)" % (path, e.strerror or e))
+            continue
+        (bad if pct >= limit else good).append("%s %.0f%% used" % (path, pct))
+    if bad:
+        return False, "; ".join(bad + good) + " (limit %g%%)" % limit
+    return True, "; ".join(good)
+
+
+CHECKS = {
+    "coordinator": check_coordinator,
+    "gateway": check_gateway,
+    "worker": check_worker,
+    "backup": check_backup,
+    "pull": check_pull,
+    "disk": check_disk,
+}
+
+
+def run_checks(cfg, p):
+    results = []
+    for name in cfg["checks"]:
+        fn = CHECKS[name]
+        try:
+            ok, detail = fn(cfg, p)
+        except Exception as e:  # a broken probe is a failed check, never a crash
+            ok, detail = False, "check crashed (%s)" % type(e).__name__
+        log("%-4s %s: %s" % ("OK" if ok else "FAIL", name, detail))
+        results.append((name, ok, detail))
+    return results
+
+
+# --- credentials and posting --------------------------------------------------------------------
+
+class CredentialError(Exception):
+    pass
+
+
+def parse_env(text: str) -> dict:
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k.startswith("export "):
+            k = k[len("export "):].strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+            v = v[1:-1]
+        out[k] = v
+    return out
+
+
+def load_credentials(cfg, p):
+    """Return (token, user). Raises CredentialError with a message that never contains a secret."""
+    src = cfg["pushover"]
+    if src.get("source") == "keychain":
+        vals = []
+        for item in (src["token_item"], src["user_item"]):
+            rc, out = p.run([cfg["bins"]["security"], "find-generic-password", "-s", item, "-w"],
+                            cfg["command_timeout"])
+            if rc != 0 or not out.strip():
+                raise CredentialError("Keychain item %s not readable" % item)
+            vals.append(out.strip())
+        return vals[0], vals[1]
+    path = src["env_file"]
+    try:
+        st = p.stat(path)
+    except OSError as e:
+        raise CredentialError("%s missing (%s)" % (path, e.strerror or e)) from None
+    import stat as stat_mod
+    if not stat_mod.S_ISREG(st.st_mode):
+        raise CredentialError("%s is not a regular file" % path)
+    if st.st_mode & 0o077:
+        raise CredentialError("%s has mode %o; must be 600" % (path, stat_mod.S_IMODE(st.st_mode)))
+    if st.st_uid != p.uid():
+        raise CredentialError("%s is not owned by the running user" % path)
+    try:
+        env = parse_env(p.read_text(path))
+    except OSError as e:
+        raise CredentialError("%s unreadable (%s)" % (path, e.strerror or e)) from None
+    # One convention everywhere (watchdog, harbor-backup-nightly, post-receive): PUSHOVER_APP_TOKEN /
+    # PUSHOVER_USER_KEY, as in the mini's ~/monitoring/.pushover. The old post-receive names
+    # PUSHOVER_TOKEN / PUSHOVER_USER are still accepted.
+    token = env.get("PUSHOVER_APP_TOKEN") or env.get("PUSHOVER_TOKEN") or ""
+    user = env.get("PUSHOVER_USER_KEY") or env.get("PUSHOVER_USER") or ""
+    if not token or not user:
+        raise CredentialError("%s lacks PUSHOVER_APP_TOKEN or PUSHOVER_USER_KEY" % path)
+    return token, user
+
+
+def _q(value: str) -> str:
+    return '"%s"' % str(value).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+class CurlPoster:
+    """Post to Pushover with curl; the whole request (tokens included) goes in a config on stdin."""
+
+    def __init__(self, cfg, p):
+        self.cfg, self.p = cfg, p
+
+    def __call__(self, token, user, title, message, priority) -> bool:
+        fields = [("token", token), ("user", user), ("title", title),
+                  ("message", message[:1000]), ("priority", str(priority))]
+        conf = "".join("form-string = %s\n" % _q("%s=%s" % kv) for kv in fields)
+        conf += "url = %s\n" % _q(self.cfg["pushover_url"])
+        rc, out = self.p.run([self.cfg["bins"]["curl"], "-s", "-m", "15", "-K", "-"],
+                             self.cfg["command_timeout"], input_bytes=conf.encode("utf-8"))
+        return rc == 0 and re.search(r'"status"\s*:\s*1', out or "") is not None
+
+
+# --- alert state --------------------------------------------------------------------------------
+
+def read_state(path: str) -> dict:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(path: str, data: dict) -> None:
+    tmp = path + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def plan_alert(cfg, prev: dict, failed: list, now: float):
+    """Decide what to send. Returns (kind, new_names) with kind in None/'fail'/'repeat'/'recovered'."""
+    was = prev.get("failing") or []
+    if failed:
+        new = [n for n in failed if n not in was]
+        if not prev.get("alerted") or new:
+            return "fail", new
+        last = float(prev.get("last_alert_at") or 0)
+        if now - last >= float(cfg["alert_repeat_hours"]) * 3600:
+            return "repeat", []
+        return None, []
+    if was and prev.get("alerted"):
+        return "recovered", []
+    return None, []
+
+
+def compose(cfg, kind, results):
+    machine = cfg["machine"]
+    if kind == "recovered":
+        return ("Agent Harbor recovered",
+                "All checks pass again on %s." % machine, -1)
+    lines = ["- %s: %s" % (LABELS.get(n, n), d) for n, ok, d in results if not ok]
+    head = "Still failing" if kind == "repeat" else "Problem found"
+    title = "Agent Harbor: %s on %s" % ("problem" if kind != "repeat" else "still failing", machine)
+    msg = "%s by the watchdog on %s:\n%s" % (head, machine, "\n".join(lines))
+    return title, msg, 1
+
+
+def process_alerts(cfg, p, results, state_path, dry_run, poster=None) -> None:
+    failed = [n for n, ok, _ in results if not ok]
+    prev = read_state(state_path)
+    now = p.now()
+    kind, _new = plan_alert(cfg, prev, failed, now)
+    new_state = dict(prev)
+    new_state["failing"] = failed
+    new_state["checked_at"] = now
+    if not failed:
+        new_state.pop("alerted", None)
+    if kind is None:
+        if not dry_run:
+            write_state(state_path, new_state)
+        return
+    title, msg, prio = compose(cfg, kind, results)
+    if dry_run:
+        log("dry-run: would send Pushover (priority %d) %r: %s" % (prio, title, msg.replace("\n", " | ")))
+        return
+    sent = False
+    try:
+        token, user = load_credentials(cfg, p)
+    except CredentialError as e:
+        log("alert NOT sent: %s" % e)
+    else:
+        post = poster or CurlPoster(cfg, p)
+        sent = bool(post(token, user, title, msg, prio))
+        del token, user
+        log("alert %s: %s" % ("sent" if sent else "FAILED to send", title))
+    if kind == "recovered":
+        if not sent:
+            new_state["failing"] = prev.get("failing") or []  # try the recovery message again
+            new_state["alerted"] = True
+    elif sent:
+        new_state["alerted"] = True
+        new_state["last_alert_at"] = now
+    else:
+        new_state["alerted"] = bool(prev.get("alerted"))
+        new_state["failing"] = [n for n in failed if n in (prev.get("failing") or [])]
+    write_state(state_path, new_state)
+
+
+# --- main ---------------------------------------------------------------------------------------
+
+def acquire_lock(state_dir: str):
+    fd = os.open(os.path.join(state_dir, "watchdog.lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        if e.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+            return None
+        raise
+    return fd
+
+
+def run(argv=None, probes=None, poster=None) -> int:
+    ap = argparse.ArgumentParser(prog=PROG)
+    ap.add_argument("--role", required=True, choices=sorted(ROLE_DEFAULTS))
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--state-dir")
+    ap.add_argument("--config")
+    a = ap.parse_args(argv)
+    try:
+        cfg = load_config(a.role, a.config)
+    except (OSError, ValueError) as e:
+        log("FAIL config: %s" % e)
+        return 1
+    p = probes or Probes()
+    state_dir = os.path.expanduser(a.state_dir or cfg["state_dir"])
+    try:
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
+        lock = acquire_lock(state_dir)
+    except OSError as e:
+        log("FAIL state dir %s: %s" % (state_dir, e.strerror or e))
+        return 1
+    if lock is None:
+        log("another watchdog run is in progress; skipping")
+        return 0
+    try:
+        results = run_checks(cfg, p)
+        failed = [n for n, ok, _ in results if not ok]
+        log("summary: %s%s" % ("all %d checks ok" % len(results) if not failed else
+                               "%d failed (%s)" % (len(failed), ", ".join(failed)),
+                               " [dry-run]" if a.dry_run else ""))
+        try:
+            process_alerts(cfg, p, results, os.path.join(state_dir, "watchdog-state.json"),
+                           a.dry_run, poster)
+        except OSError as e:
+            log("alert state error: %s" % (e.strerror or e))
+        return 1 if failed else 0
+    finally:
+        os.close(lock)
+
+
+if __name__ == "__main__":
+    sys.exit(run())

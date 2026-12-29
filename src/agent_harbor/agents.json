@@ -1,0 +1,51 @@
+{
+ "version": 1,
+ "_comment": "Agent registry: who each worker identity is in chat. agent_id is the identity proven by the worker's API token (config.WORKER_TOKEN_KEYS), never a name. To add an agent (e.g. a family agent): add an entry here and its token key in config.py. 'aliases' target the agent explicitly when a message starts with '@alias ', 'alias:' or 'alias,' (e.g. 'inky: ...'). 'route_hints' are case-insensitive regexes for chats in All Agents/General with no explicit target: if any hint of the default agent matches, it stays on the default; otherwise the first other agent with a matching hint gets it; otherwise the default (mini first). Machine topics and explicit targets always win over hints. 'command' (optional, a-z0-9_, max 32) is the agent's Telegram slash command: '/<command> <message>' sends the message to that agent from any topic and is registered with setMyCommands at coordinator start. 'coordinator' is the coordinator's own chat identity (not a worker, never routed to): every message the coordinator itself sends is signed '<emoji> <name>: ...'.",
+ "coordinator": {
+  "name": "Pilot",
+  "emoji": "🐬",
+  "role": "the coordinator: routes messages, tracks tasks, asks for approvals and raises alerts"
+ },
+ "agents": [
+  {
+   "agent_id": "mini-worker",
+   "name": "Shelly",
+   "emoji": "🐢",
+   "machine": "Mac mini",
+   "role": "the always-on Mac mini server agent (16 GB RAM; Docker, Ollama, backups, the coordinator)",
+   "default": true,
+   "command": "mini",
+   "aliases": [
+    "shelly",
+    "mini"
+   ],
+   "route_hints": [
+    "\\bmac ?mini\\b",
+    "\\bthe mini\\b",
+    "\\b(home )?server\\b"
+   ]
+  },
+  {
+   "agent_id": "macbook-worker",
+   "name": "Inky",
+   "emoji": "🐙",
+   "machine": "MacBook Pro",
+   "role": "the MacBook Pro agent (64 GB RAM; heavy ML and local LLM work, the owner's laptop files and apps)",
+   "default": false,
+   "command": "inky",
+   "aliases": [
+    "inky",
+    "macbook"
+   ],
+   "route_hints": [
+    "\\bmac ?book\\b",
+    "\\b(my|the|this) laptop\\b",
+    "\\b(fine[- ]?tun\\w*|train(ing)? (a |the )?model|lora|qlora)\\b",
+    "\\bmlx\\b",
+    "\\blocal (llm|model)s?\\b",
+    "\\b\\d{2,3} ?b (model|params|parameters)\\b",
+    "\\b(13|14|27|30|32|34|70|72)b\\b"
+   ]
+  }
+ ]
+}

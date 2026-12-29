@@ -1,0 +1,1121 @@
+#!/usr/bin/python3
+"""harbor-merge: the only path by which a task branch reaches `main` on the authoritative repos.
+
+Runs as unix user `harbor` (the coordinator identity), never over SSH. Stdlib only, Python 3.9.
+
+    harbor-merge <repo> <branch> <sha>
+        Fast-forward refs/heads/<main> of <repo> to <sha> if, and only if, agent.sqlite holds
+        complete evidence (ENFORCEMENT_DESIGN.md section 3.4). Fails closed with a reason.
+
+    harbor-merge open-change <repo> <branch> [--task-id ID] [--author AGENT]
+    harbor-merge record-review <repo> <branch> <sha> <approve|request_changes>
+                               [--reviewer AGENT] [--findings TEXT]
+    harbor-merge record-test <repo> <branch> <sha> <pass|fail> <command> [--agent AGENT]
+                             [--output-hash HEX | --output-file PATH]
+                             [--passed-count N] [--failed-count N] [--skipped-count N]
+    harbor-merge record-approval <repo> <branch> <sha> <decided-by> [--ttl-seconds N] [--deny]
+        <decided-by> must be a human approver from <config>/approvers.json
+        ({"approvers": ["telegram:<id>", ...]}, harbor-owned, not group/world writable;
+        default when absent: telegram:1000000001). Worker identities are never approvers.
+    harbor-merge record-owner-approval <repo> <branch> <sha> <decided-by> [--ttl-seconds N]
+        2026-10-27 owner override: the human approver merges a change WITHOUT an agent review
+        (the reviewer machine was offline and the owner chose not to wait). Stored in its own
+        table owner_approval (reason "owner override"), never as a review row. Requires the
+        branch tip to be exactly <sha>. At merge time a valid owner approval replaces the review,
+        the reviewer's test run and the high-risk approval for that one sha; it is single use.
+        Refused (at record, evaluate --no-review and merge time) when any review or test_run row
+        exists on <sha>: an override replaces a missing review, never a negative one.
+    harbor-merge action-hash <repo> <branch> <sha>
+    harbor-merge project-docs <repo>
+        Read-only: print the project memory files (CONTEXT.md, DECISIONS.md) as committed on the
+        authoritative main of <repo>, with the main revision, as JSON. The coordinator stores
+        these as project_document; worker-reported copies are never trusted (review P4-MEDIUM).
+    harbor-merge create-repo <name> [--seed-branch task/<x> --seed-sha <sha>]
+        Folder projects (task 0039): create the authoritative bare repo <name>.git with the same
+        hooks, permissions and reader ACLs as the existing repos (idempotent; strict name check;
+        refused from a worker identity). With the seed options, create main once from a worker's
+        onboarding branch (the folder's existing main); never moves an existing main.
+    harbor-merge evaluate <repo> <branch> <sha> [--no-review]
+        Read-only: run every merge check except the approval and print risk, risk reasons,
+        changed files and the action hash (what a Telegram approval must show and bind to).
+        --no-review skips the evidence checks (review / owner approval) and only reports what
+        an owner override would merge (shown to the owner before he confirms it).
+
+Identities: the author of a change is the gateway owner of the branch (gateway.sqlite
+branch_owner, claimed by the SSH key that first pushed it); --author is only cross-checked.
+The reviewer (and test agent) is the gateway owner of the review branch: for task/<id>-<slug>
+the reviewer publishes its verdict by pushing review/<id>-<slug> with its tip exactly at the
+reviewed sha through harbor-shell. The owner must not be the author, must have pushed via SSH
+(push_audit), and the review branch tip must still equal the sha at record and merge time.
+--reviewer / --agent are only cross-checked. `coordinator` can never author, review or test.
+
+Integrity: harbor-merge loads harbor_common.py, schema_agent.sql and risk-policy.json only
+from its own installed directory and refuses to run if that directory or any of those files
+is a symlink, is not owned by the running user (harbor), or is group/world writable.
+
+Every decision (allowed or denied) is written to agent.sqlite merge_audit.
+Exit codes: 0 ok, 1 denied, 2 usage error.
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+INSTALLED_FILES = ("harbor-merge", "harbor_common.py", "schema_agent.sql", "risk-policy.json")
+
+
+def _install_problems(directory: str):
+    """Reasons the install dir cannot be trusted (owner must be us, no group/world write)."""
+    problems = []
+    uid = os.geteuid()
+    for path in [directory] + [os.path.join(directory, f) for f in INSTALLED_FILES]:
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            problems.append("%s: %s" % (path, exc.strerror))
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            problems.append("%s is a symlink" % path)
+        elif st.st_uid != uid:
+            problems.append("%s is owned by uid %d, not %d" % (path, st.st_uid, uid))
+        elif st.st_mode & 0o022:
+            problems.append("%s is group/world writable (mode %o)" % (path, st.st_mode & 0o7777))
+    return problems
+
+
+_PROBLEMS = _install_problems(HERE)
+if _PROBLEMS:  # checked before importing anything from HERE
+    sys.stderr.write("harbor-merge: denied: untrusted install directory: %s\n"
+                     % "; ".join(_PROBLEMS))
+    sys.exit(1)
+sys.path.insert(0, HERE)  # harbor_common.py, schema_agent.sql, risk-policy.json live here
+import harbor_common as hc  # noqa: E402
+
+REPO_RE = hc.REPO_RE
+BRANCH_RE = re.compile(r"^task/[a-z0-9][a-z0-9._/-]*$")
+APPROVER_RE = re.compile(r"^[a-z]+:[A-Za-z0-9_.@-]{1,64}$")  # has a colon: never an agent id
+DEFAULT_APPROVERS = ("telegram:1000000001",)
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+AGENT_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+COORDINATOR = "coordinator"
+DEFAULT_APPROVAL_TTL = 3600
+OWNER_OVERRIDE_REASON = "owner override"
+
+
+class Denied(Exception):
+    """A fail-closed refusal with a human-readable reason."""
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def schema_path() -> str:
+    return os.path.join(HERE, "schema_agent.sql")  # never from the environment
+
+
+def policy_path() -> str:
+    return os.path.join(HERE, "risk-policy.json")  # never from the environment
+
+
+def approvers():
+    """Human approvers allowed to record approvals (harbor-owned config, fail closed)."""
+    path = os.path.join(hc.config_dir(), "approvers.json")
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return set(DEFAULT_APPROVERS)
+    except OSError as exc:
+        raise Denied("approvers config unreadable: %s" % exc) from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise Denied("approvers config is not a regular file: %s" % path)
+    if st.st_uid != os.geteuid() or st.st_mode & 0o022:
+        raise Denied("approvers config must be owned by harbor and not group/world writable")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            names = json.load(fh)["approvers"]
+        if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+            raise ValueError("'approvers' must be a list of strings")
+    except Exception as exc:  # noqa: BLE001
+        raise Denied("approvers config invalid (%s): %s" % (path, exc)) from None
+    bad = [n for n in names if not APPROVER_RE.match(n)]
+    if bad:
+        raise Denied("approvers config lists non-human identities: %r" % bad)
+    return set(names)
+
+
+def open_agent_db() -> sqlite3.Connection:
+    directory = hc.data_dir()
+    if not os.path.isdir(directory):
+        raise Denied("data dir missing: %s" % directory)  # never create a substitute
+    conn = sqlite3.connect(os.path.join(directory, "agent.sqlite"), timeout=10, isolation_level=None)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=10000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    with open(schema_path(), encoding="utf-8") as fh:
+        conn.executescript(fh.read())
+    _add_missing_columns(conn, "test_run", TEST_RUN_COLUMNS)
+    _add_missing_columns(conn, "merge_record", MERGE_RECORD_COLUMNS)
+    return conn
+
+
+# Columns added to test_run after its first release: CREATE TABLE IF NOT EXISTS leaves an
+# existing table as it is, so they are added here (idempotent, nullable, no data rewritten).
+TEST_RUN_COLUMNS = (("passed_count", "INTEGER"), ("failed_count", "INTEGER"), ("skipped_count", "INTEGER"))
+MERGE_RECORD_COLUMNS = (("evidence", "TEXT"),)
+
+
+def _add_missing_columns(conn, table, columns) -> None:
+    have = {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table)}
+    for name, decl in columns:
+        if name not in have:
+            try:
+                conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, name, decl))
+            except sqlite3.OperationalError as exc:  # a concurrent harbor-merge added it first
+                if "duplicate column" not in str(exc):
+                    raise
+
+
+def open_gateway_db_readonly() -> sqlite3.Connection:
+    path = os.path.join(hc.data_dir(), "gateway.sqlite")
+    if not os.path.isfile(path):
+        raise Denied("gateway.sqlite missing: no gateway identities to validate against")
+    # Not `?mode=ro`: macOS's system SQLite (/usr/bin/python3) cannot open a WAL database
+    # read-only once its -wal/-shm files are gone (any other SQLite that closes it last deletes
+    # them), and every merge would then be denied. harbor owns the file; query_only forbids writes.
+    conn = sqlite3.connect(path, timeout=10)
+    conn.execute("PRAGMA query_only=ON")
+    return conn
+
+
+def audit(conn, action, decision, reason, repo=None, branch=None, sha=None, change_id=None):
+    """Never raises: a failed audit is reported on stderr."""
+    try:
+        conn.execute(
+            "INSERT INTO merge_audit (ts, action, repo, branch, sha, change_id, decision, reason)"
+            " VALUES (?,?,?,?,?,?,?,?)",
+            (hc.now(), action, repo, branch, sha, change_id, decision, reason),
+        )
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write("harbor-merge: audit write failed: %s\n" % exc)
+
+
+def action_hash(repo: str, branch: str, sha: str) -> str:
+    """sha256 over repo, branch and sha joined by NUL (unambiguous)."""
+    return hashlib.sha256(("%s\0%s\0%s" % (repo, branch, sha)).encode("utf-8")).hexdigest()
+
+
+def bare_path(repo: str) -> str:
+    if not REPO_RE.match(repo) or repo in (".", ".."):
+        raise Denied("invalid repo name: %r" % repo)
+    if hc.canonical_repo(repo) != repo:  # exact directory entry; APFS folds case
+        raise Denied("no such repo: %s" % repo)
+    return os.path.join(hc.repos_dir(), repo + ".git")
+
+
+def check_args(repo: str, branch: str, sha: str = None) -> str:
+    bare = bare_path(repo)
+    if not BRANCH_RE.match(branch) or not hc.worker_ref_ok("refs/heads/" + branch):
+        raise Denied("invalid branch (must be task/<id>-<slug>): %r" % branch)
+    if sha is not None and not SHA_RE.match(sha):
+        raise Denied("sha must be a full 40-character lowercase hex commit id")
+    return bare
+
+
+def check_agent_name(agent: str, role: str) -> None:
+    if not AGENT_RE.match(agent or ""):
+        raise Denied("invalid %s identity: %r" % (role, agent))
+    if agent == COORDINATOR:
+        raise Denied("coordinator cannot act as %s" % role)
+
+
+def git(bare: str, *args: str, check: bool = True) -> subprocess.CompletedProcess:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    return subprocess.run(
+        ["git", "--git-dir", bare, *args], env=env, capture_output=True, text=True, check=check
+    )
+
+
+def rev(bare: str, ref: str):
+    r = git(bare, "rev-parse", "--verify", "-q", ref + "^{commit}", check=False)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def main_ref(bare: str) -> str:
+    r = git(bare, "symbolic-ref", "HEAD", check=False)
+    head = r.stdout.strip()
+    return head if r.returncode == 0 and head.startswith("refs/heads/") else "refs/heads/main"
+
+
+def branch_owner(repo: str, branch: str):
+    """Gateway owner of an existing branch. Rows are matched case-insensitively (defense in
+    depth against case-aliased refs; more than one owner fails closed) and a row whose ref
+    does not exist in the bare repo (exact name) is stale and ignored."""
+    ref = "refs/heads/" + branch
+    bare = bare_path(repo)
+    present = git(bare, "for-each-ref", "--format=%(refname)", "refs/heads/", check=False)
+    if ref not in present.stdout.split():
+        return None
+    gw = open_gateway_db_readonly()
+    try:
+        rows = gw.execute(
+            "SELECT DISTINCT agent FROM branch_owner WHERE repo=? AND lower(ref)=lower(?)",
+            (repo, ref),
+        ).fetchall()
+    finally:
+        gw.close()
+    if len(rows) > 1:
+        raise Denied("branch %s has conflicting owners %s" % (branch, sorted(r[0] for r in rows)))
+    return rows[0][0] if rows else None
+
+
+def review_branch_for(branch: str) -> str:
+    """task/<id>-<slug> -> review/<id>-<slug> (the reviewer's verdict branch)."""
+    return "review/" + branch[len("task/"):]
+
+
+def derive_reviewer(bare: str, repo: str, branch: str, sha: str, author: str, claimed=None,
+                    role: str = "reviewer") -> str:
+    """The reviewer is the gateway owner of review/<id>-<slug>, whose tip must be exactly sha."""
+    rbranch = review_branch_for(branch)
+    owner = branch_owner(repo, rbranch)
+    if owner is None:
+        raise Denied("no review branch %s owned by a gateway identity" % rbranch)
+    check_agent_name(owner, role)
+    if claimed is not None and claimed != owner:
+        raise Denied("claimed %s %r is not the owner %r of %s" % (role, claimed, owner, rbranch))
+    tip = rev(bare, "refs/heads/" + rbranch)
+    if tip != sha:
+        raise Denied("review branch %s tip %s != reviewed sha %s"
+                     % (rbranch, (tip or "missing")[:12], sha[:12]))
+    if owner == author:
+        raise Denied("review branch %s is owned by the author %s; agents cannot review their own"
+                     " work" % (rbranch, owner))
+    require_gateway_identity(owner, role)
+    return owner
+
+
+def require_gateway_identity(agent: str, role: str) -> None:
+    """The agent must have authenticated through harbor-shell at least once (SSH key)."""
+    check_agent_name(agent, role)
+    gw = open_gateway_db_readonly()
+    try:
+        row = gw.execute(
+            "SELECT 1 FROM push_audit WHERE agent=? AND via_ssh=1 AND decision='allowed' LIMIT 1",
+            (agent,),
+        ).fetchone()
+    finally:
+        gw.close()
+    if row is None:
+        raise Denied("%s %r is not a known gateway identity" % (role, agent))
+
+
+def open_change_for(conn, repo: str, branch: str):
+    return conn.execute(
+        "SELECT change_id, author_agent FROM change_request WHERE repo=? AND branch=? AND state='open'",
+        (repo, branch),
+    ).fetchone()
+
+
+# ---------------------------------------------------------------- risk policy
+
+
+def glob_to_regex(pattern: str) -> str:
+    out = []
+    i = 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return "^" + "".join(out) + "$"
+
+
+def load_policy():
+    """(path rules, repos where every change is high risk). Fails closed."""
+    path = policy_path()
+    try:
+        with open(path, encoding="utf-8") as fh:
+            policy = json.load(fh)
+        patterns = policy["high"]
+        if not isinstance(patterns, list) or not all(isinstance(p, str) and p for p in patterns):
+            raise ValueError("'high' must be a list of non-empty strings")
+        repos = policy.get("always_high_repos", [])
+        if not isinstance(repos, list) or not all(isinstance(r, str) and r for r in repos):
+            raise ValueError("'always_high_repos' must be a list of non-empty strings")
+        flags = re.IGNORECASE if policy.get("case_insensitive", True) else 0
+        return [(p, re.compile(glob_to_regex(p), flags)) for p in patterns], set(repos)
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        raise Denied("risk policy unreadable (%s): %s" % (path, exc)) from None
+
+
+def changed_entries(bare: str, base: str, sha: str):
+    """[(old_mode, new_mode, path)] from `git diff --raw -z --no-renames base sha`."""
+    r = git(bare, "diff", "--raw", "--no-renames", "--no-abbrev", "-z", base, sha, check=False)
+    if r.returncode != 0:
+        raise Denied("cannot compute diff %s..%s" % (base[:12], sha[:12]))
+    fields = r.stdout.split("\0")
+    out = []
+    i = 0
+    while i < len(fields):
+        meta = fields[i]
+        if not meta:
+            i += 1
+            continue
+        if not meta.startswith(":") or i + 1 >= len(fields):
+            raise Denied("unparsable diff output")
+        parts = meta[1:].split()
+        out.append((parts[0], parts[1], fields[i + 1]))
+        i += 2
+    return out
+
+
+ZERO_MODE = "000000"  # side of an added or deleted entry in `git diff --raw`
+
+
+def risk_class(bare: str, base: str, sha: str, repo: str = None):
+    """Return ('high'|'low', [matching 'path (pattern)' strings]). Regardless of path, these
+    are high risk: any symlink (mode 120000) or submodule (gitlink, mode 160000) added, changed
+    or removed, and any mode change of an existing entry (e.g. 100644 -> 100755).
+    2026-10-27 review B3: in a repo listed in the policy's always_high_repos (agent-harbor itself:
+    gateway, merge gate, agents, secret scan, redaction, skills, tools...) EVERY change is high
+    risk, so the owner approves each one; the path list cannot miss a sensitive file there."""
+    rules, always_high = load_policy()
+    hits = []
+    if repo is not None and repo in always_high:
+        hits.append("repo %s (every change is high risk)" % repo)
+    for old_mode, new_mode, path in changed_entries(bare, base, sha):
+        if "120000" in (old_mode, new_mode):
+            hits.append("%s (symlink)" % path)
+            continue
+        if "160000" in (old_mode, new_mode):
+            hits.append("%s (submodule)" % path)
+            continue
+        if old_mode != new_mode and ZERO_MODE not in (old_mode, new_mode):
+            hits.append("%s (mode %s -> %s)" % (path, old_mode, new_mode))
+            continue
+        for pattern, rx in rules:
+            if rx.match(path):
+                hits.append("%s (%s)" % (path, pattern))
+                break
+    return ("high" if hits else "low"), hits
+
+
+# ---------------------------------------------------------------- subcommands
+
+
+def cmd_open_change(conn, a) -> dict:
+    check_args(a.repo, a.branch)
+    owner = branch_owner(a.repo, a.branch)
+    if owner is None:
+        raise Denied("branch %s has no gateway owner (never pushed by a worker)" % a.branch)
+    check_agent_name(owner, "author")
+    if a.author is not None and a.author != owner:
+        raise Denied("claimed author %r is not the branch owner %r" % (a.author, owner))
+    existing = open_change_for(conn, a.repo, a.branch)
+    if existing is not None:
+        raise Denied("change %d already open for %s" % (existing[0], a.branch))
+    cur = conn.execute(
+        "INSERT INTO change_request (repo, branch, author_agent, task_id, created_at, state)"
+        " VALUES (?,?,?,?,?, 'open')",
+        (a.repo, a.branch, owner, a.task_id, hc.now()),
+    )
+    return {"change_id": cur.lastrowid, "author_agent": owner}
+
+
+def _change_and_sha(conn, a):
+    bare = check_args(a.repo, a.branch, a.sha)
+    change = open_change_for(conn, a.repo, a.branch)
+    if change is None:
+        raise Denied("no open change_request for %s" % a.branch)
+    if rev(bare, a.sha) != a.sha:
+        raise Denied("commit %s does not exist in %s" % (a.sha[:12], a.repo))
+    return bare, change
+
+
+def cmd_record_review(conn, a) -> dict:
+    bare, (change_id, author) = _change_and_sha(conn, a)
+    reviewer = derive_reviewer(bare, a.repo, a.branch, a.sha, author, a.reviewer, "reviewer")
+    cur = conn.execute(
+        "INSERT INTO review (change_id, sha, reviewer_agent, verdict, findings, created_at)"
+        " VALUES (?,?,?,?,?,?)",
+        (change_id, a.sha, reviewer, a.verdict, a.findings, hc.now()),
+    )
+    return {"review_id": cur.lastrowid, "change_id": change_id, "reviewer_agent": reviewer}
+
+
+def cmd_record_test(conn, a) -> dict:
+    bare, (change_id, author) = _change_and_sha(conn, a)
+    agent = derive_reviewer(bare, a.repo, a.branch, a.sha, author, a.agent, "test agent")
+    output_hash = a.output_hash
+    if a.output_file:
+        with open(a.output_file, "rb") as fh:
+            output_hash = hashlib.sha256(fh.read()).hexdigest()
+    if output_hash is not None and not re.match(r"^[0-9a-f]{64}$", output_hash):
+        raise Denied("output hash must be sha256 hex")
+    counts = (a.passed_count, a.failed_count, a.skipped_count)
+    if any(n is not None and not 0 <= n <= 10000000 for n in counts):
+        raise Denied("test counts must be between 0 and 10000000")
+    cur = conn.execute(
+        "INSERT INTO test_run (change_id, sha, agent, command, passed, output_hash, created_at,"
+        " passed_count, failed_count, skipped_count) VALUES (?,?,?,?,?,?,?,?,?,?)",
+        (change_id, a.sha, agent, a.command, 1 if a.result == "pass" else 0, output_hash, hc.now())
+        + counts,
+    )
+    return {"run_id": cur.lastrowid, "change_id": change_id, "agent": agent,
+            "passed_count": a.passed_count, "failed_count": a.failed_count,
+            "skipped_count": a.skipped_count}
+
+
+def _require_not_worker(what: str) -> None:
+    """Review M2 (defense in depth): human approvals are never recorded from a worker's context.
+    harbor-shell gives workers git only and execs the coordinator-merge door with a clean
+    environment (no HARBOR_VIA_SSH, no HARBOR_AGENT); a worker identity or an SSH marker here
+    means the call did not come through that path."""
+    agent = os.environ.get("HARBOR_AGENT")
+    if os.environ.get("HARBOR_VIA_SSH") or (agent and agent != COORDINATOR):
+        raise Denied("%s cannot be recorded from a worker identity (%s)"
+                     % (what, agent or "via ssh"))
+
+
+def cmd_record_approval(conn, a) -> dict:
+    _require_not_worker("an approval")
+    _bare, (change_id, _author) = _change_and_sha(conn, a)
+    if not APPROVER_RE.match(a.decided_by or "") or a.decided_by not in approvers():
+        raise Denied("approver %r is not an allowed human approver" % a.decided_by)
+    expires = _expires(a.ttl_seconds)
+    cur = conn.execute(
+        "INSERT INTO approval (change_id, sha, action_hash, expires_at, decided_by, decision)"
+        " VALUES (?,?,?,?,?,?)",
+        (change_id, a.sha, action_hash(a.repo, a.branch, a.sha), expires, a.decided_by,
+         "deny" if a.deny else "approve"),
+    )
+    return {"approval_id": cur.lastrowid, "change_id": change_id, "expires_at": expires}
+
+
+def _expires(ttl_seconds: int) -> str:
+    if ttl_seconds <= 0 or ttl_seconds > 7 * 24 * 3600:
+        raise Denied("ttl must be between 1 second and 7 days")
+    return (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=ttl_seconds)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def cmd_record_owner_approval(conn, a) -> dict:
+    """The owner approves this exact sha without an agent review (owner override)."""
+    _require_not_worker("an owner approval")
+    bare, (change_id, _author) = _change_and_sha(conn, a)
+    if not APPROVER_RE.match(a.decided_by or "") or a.decided_by not in approvers():
+        raise Denied("approver %r is not an allowed human approver" % a.decided_by)
+    _require_no_agent_evidence(conn, change_id, a.sha)
+    tip = rev(bare, "refs/heads/" + a.branch)
+    if tip != a.sha:
+        raise Denied("branch tip %s != sha %s: an owner override binds the current tip only"
+                     % ((tip or "missing")[:12], a.sha[:12]))
+    expires = _expires(a.ttl_seconds)
+    # Review M1: a retry (e.g. the coordinator lost the first reply) reuses the usable row it
+    # already recorded for this exact action instead of adding a second one.
+    found, _reasons = _owner_approval(conn, change_id, a.repo, a.branch, a.sha)
+    if found is not None and found[1] == a.decided_by:
+        row = conn.execute("SELECT expires_at FROM owner_approval WHERE owner_approval_id=?",
+                           (found[0],)).fetchone()
+        return {"owner_approval_id": found[0], "change_id": change_id, "expires_at": row[0],
+                "reason": OWNER_OVERRIDE_REASON, "decided_by": a.decided_by, "reused": True}
+    cur = conn.execute(
+        "INSERT INTO owner_approval (change_id, sha, action_hash, decided_by, reason, created_at,"
+        " expires_at) VALUES (?,?,?,?,?,?,?)",
+        (change_id, a.sha, action_hash(a.repo, a.branch, a.sha), a.decided_by,
+         OWNER_OVERRIDE_REASON, hc.now(), expires),
+    )
+    return {"owner_approval_id": cur.lastrowid, "change_id": change_id, "expires_at": expires,
+            "reason": OWNER_OVERRIDE_REASON, "decided_by": a.decided_by}
+
+
+def _require_no_agent_evidence(conn, change_id: int, sha: str) -> None:
+    """Review S1 (2026-10-27): an owner override replaces a review that never happened (the
+    reviewer was offline). It never overrides a review or test that did happen: if any review or
+    test_run row exists for this change on exactly sha (request_changes, a failing test, or even
+    an approval whose evidence is incomplete), the override is refused and the agent evidence
+    decides."""
+    review = conn.execute(
+        "SELECT reviewer_agent, verdict FROM review WHERE change_id=? AND sha=?"
+        " ORDER BY review_id DESC LIMIT 1",
+        (change_id, sha),
+    ).fetchone()
+    if review is not None:
+        raise Denied("owner override refused: %s already reviewed %s (%s); the review decides"
+                     % (review[0], sha[:12], review[1]))
+    test = conn.execute(
+        "SELECT agent, passed FROM test_run WHERE change_id=? AND sha=? ORDER BY run_id DESC LIMIT 1",
+        (change_id, sha),
+    ).fetchone()
+    if test is not None:
+        raise Denied("owner override refused: %s already tested %s (%s); the review decides"
+                     % (test[0], sha[:12], "pass" if test[1] == 1 else "fail"))
+
+
+def _owner_approval(conn, change_id: int, repo: str, branch: str, sha: str):
+    """(owner_approval_id, decided_by) of a usable owner override for exactly this action, or
+    (None, reasons). Usable: allowed approver, same action hash, not consumed, not expired."""
+    rows = conn.execute(
+        "SELECT owner_approval_id, action_hash, expires_at, consumed_at, decided_by FROM owner_approval"
+        " WHERE change_id=? AND sha=? ORDER BY owner_approval_id DESC",
+        (change_id, sha),
+    ).fetchall()
+    expected, now, allowed, reasons = action_hash(repo, branch, sha), hc.now(), approvers(), []
+    for oid, ahash, expires_at, consumed_at, decided_by in rows:
+        if decided_by not in allowed:
+            reasons.append("owner #%d approver %r not allowed" % (oid, decided_by))
+        elif ahash != expected:
+            reasons.append("owner #%d action_hash mismatch" % oid)
+        elif consumed_at is not None:
+            reasons.append("owner #%d already consumed" % oid)
+        elif expires_at <= now:
+            reasons.append("owner #%d expired %s" % (oid, expires_at))
+        else:
+            return (oid, decided_by), reasons
+    return None, reasons
+
+
+def _agent_review_evidence(conn, bare, repo, branch, sha, change_id, author) -> str:
+    """The reviewer identity if an approving agent review + its passing test run exist on sha."""
+    review = conn.execute(
+        "SELECT reviewer_agent, verdict FROM review WHERE change_id=? AND sha=?"
+        " ORDER BY review_id DESC LIMIT 1",
+        (change_id, sha),
+    ).fetchone()
+    if review is None:
+        raise Denied("no review on exactly %s" % sha[:12])
+    reviewer, verdict = review
+    if verdict != "approve":
+        raise Denied("latest review on %s is %s by %s" % (sha[:12], verdict, reviewer))
+    if reviewer == author:
+        raise Denied("reviewer %s is the author; self-review rejected" % reviewer)
+    # Re-derive the reviewer from the gateway now: the review branch must still be owned by the
+    # recorded reviewer and still point at exactly sha (fails closed on forged review rows).
+    current = derive_reviewer(bare, repo, branch, sha, author)
+    if current != reviewer:
+        raise Denied("review row names %s but review branch is owned by %s" % (reviewer, current))
+
+    test = conn.execute(
+        "SELECT passed FROM test_run WHERE change_id=? AND sha=? AND agent=?"
+        " ORDER BY run_id DESC LIMIT 1",
+        (change_id, sha, reviewer),
+    ).fetchone()
+    if test is None:
+        raise Denied("no test_run on %s by the reviewer %s" % (sha[:12], reviewer))
+    if test[0] != 1:
+        raise Denied("latest test_run on %s by %s failed" % (sha[:12], reviewer))
+    return reviewer
+
+
+def _gate(conn, a, require_evidence: bool = True) -> dict:
+    """Every merge condition except the high-risk approval (shared by merge and evaluate).
+    Evidence is an approving agent review (+ the reviewer's passing test run) by a gateway
+    identity other than the author, or else a usable owner override (owner_approval).
+    require_evidence=False (evaluate --no-review) skips that part only."""
+    if os.environ.get("HARBOR_VIA_SSH"):
+        raise Denied("harbor-merge cannot run over ssh")
+    bare = check_args(a.repo, a.branch, a.sha)
+    if os.stat(bare).st_uid != os.geteuid():
+        raise Denied("must run as the owner of the authoritative repos (unix user harbor)")
+    repo, branch, sha = a.repo, a.branch, a.sha
+
+    change = open_change_for(conn, repo, branch)
+    if change is None:
+        raise Denied("no open change_request for %s" % branch)
+    change_id, author = change
+    a.change_id = change_id
+
+    owner = branch_owner(repo, branch)
+    if owner != author:
+        raise Denied("branch owner %r no longer matches change author %r" % (owner, author))
+
+    tip = rev(bare, "refs/heads/" + branch)
+    if tip is None:
+        raise Denied("branch %s does not exist in %s" % (branch, repo))
+    if tip != sha:
+        raise Denied("branch tip %s != requested sha %s (pushed after review?)" % (tip[:12], sha[:12]))
+
+    reviewer, evidence, owner_id = None, "none", None
+    if require_evidence:
+        try:
+            reviewer = _agent_review_evidence(conn, bare, repo, branch, sha, change_id, author)
+            evidence = "agent_review"
+        except Denied as review_denied:
+            # No usable agent review: an owner override on exactly this action is the only
+            # other evidence harbor-merge accepts, and only if no agent reviewed or tested this
+            # sha at all (review S1: never over a request_changes or a failing test). Without
+            # one, the review reason stands.
+            try:
+                _require_no_agent_evidence(conn, change_id, sha)
+            except Denied:
+                raise review_denied from None
+            found, reasons = _owner_approval(conn, change_id, repo, branch, sha)
+            if found is None:
+                extra = ("; " + "; ".join(reasons)) if reasons else ""
+                raise Denied(str(review_denied) + extra) from None
+            owner_id, reviewer = found
+            evidence = "owner_override"
+
+    mref = main_ref(bare)
+    main_sha = rev(bare, mref)
+    if main_sha is None:
+        raise Denied("%s does not exist in %s" % (mref, repo))
+    if main_sha == sha:
+        raise Denied("nothing to merge: %s already at %s" % (mref, sha[:12]))
+    if git(bare, "merge-base", "--is-ancestor", main_sha, sha, check=False).returncode != 0:
+        raise Denied("rebase required: %s is not an ancestor of %s" % (mref, sha[:12]))
+
+    risk, hits = risk_class(bare, main_sha, sha, repo)
+    return {"bare": bare, "change_id": change_id, "author": author, "reviewer": reviewer,
+            "main_sha": main_sha, "mref": mref, "risk": risk, "hits": hits,
+            "evidence": evidence, "owner_approval_id": owner_id}
+
+
+def cmd_evaluate(conn, a) -> dict:
+    """Read-only: would this sha merge, and does it need a human approval? Writes no evidence.
+    The coordinator uses it to decide between an automatic merge and a Telegram approval."""
+    no_review = getattr(a, "no_review", False)
+    g = _gate(conn, a, require_evidence=not no_review)
+    if no_review:  # what the owner is shown before an override: refuse up front if it can't merge
+        _require_no_agent_evidence(conn, g["change_id"], a.sha)
+    files = sorted({path for _o, _n, path in changed_entries(g["bare"], g["main_sha"], a.sha)})
+    return {
+        "change_id": g["change_id"], "repo": a.repo, "branch": a.branch, "sha": a.sha,
+        "author_agent": g["author"], "reviewer_agent": g["reviewer"],
+        "previous_main": g["main_sha"], "risk": g["risk"], "risk_reasons": g["hits"],
+        "files": files, "action_hash": action_hash(a.repo, a.branch, a.sha),
+        "evidence": g["evidence"],
+    }
+
+
+PROJECT_DOC_PATHS = ("CONTEXT.md", "DECISIONS.md")
+PROJECT_DOC_MAX = 64000  # bytes, same cap as agent_harbor.db.memory.DOCUMENT_MAX
+
+
+def project_docs(repo: str) -> dict:
+    """The memory files at the tip of the bare repo's main (git cat-file; never a worktree)."""
+    bare = bare_path(repo)
+    ref = main_ref(bare)
+    sha = rev(bare, ref)
+    docs = []
+    if sha is not None:
+        for path in PROJECT_DOC_PATHS:
+            spec = "%s:%s" % (sha, path)
+            t = git(bare, "cat-file", "-t", spec, check=False)
+            if t.returncode != 0 or t.stdout.strip() != "blob":
+                continue
+            r = subprocess.run(
+                ["git", "--git-dir", bare, "cat-file", "blob", spec], capture_output=True, check=False,
+                env={k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
+            )
+            if r.returncode != 0:
+                continue
+            raw = r.stdout
+            docs.append({
+                "path": path, "sha256": hashlib.sha256(raw).hexdigest(), "bytes": len(raw),
+                "truncated": len(raw) > PROJECT_DOC_MAX,
+                "content": raw[:PROJECT_DOC_MAX].decode("utf-8", "replace"),
+            })
+    return {"repo": repo, "ref": ref, "revision": sha, "documents": docs}
+
+
+def cmd_merge(conn, a) -> dict:
+    """Verify all evidence, then fast-forward main. Caller holds BEGIN IMMEDIATE."""
+    g = _gate(conn, a)
+    repo, branch, sha = a.repo, a.branch, a.sha
+    bare, change_id, author, reviewer = g["bare"], g["change_id"], g["author"], g["reviewer"]
+    main_sha, mref, risk, hits = g["main_sha"], g["mref"], g["risk"], g["hits"]
+    evidence, owner_id = g["evidence"], g["owner_approval_id"]
+    approval_id = None
+    if evidence == "owner_override":
+        # The owner's own approval of exactly this action: it stands in for the review, the
+        # reviewer's tests and (he saw the risk before confirming) the high-risk approval.
+        cur = conn.execute(
+            "UPDATE owner_approval SET consumed_at=? WHERE owner_approval_id=? AND consumed_at IS NULL",
+            (hc.now(), owner_id),
+        )
+        if cur.rowcount != 1:
+            raise Denied("owner approval #%d could not be consumed" % owner_id)
+    elif risk == "high":
+        expected = action_hash(repo, branch, sha)
+        rows = conn.execute(
+            "SELECT approval_id, action_hash, expires_at, decision, consumed_at, decided_by"
+            " FROM approval"
+            " WHERE change_id=? AND sha=? ORDER BY approval_id DESC",
+            (change_id, sha),
+        ).fetchall()
+        now = hc.now()
+        allowed = approvers()
+        reasons = []
+        for aid, ahash, expires_at, decision, consumed_at, decided_by in rows:
+            if decided_by not in allowed:
+                reasons.append("#%d approver %r not allowed" % (aid, decided_by))
+            elif decision != "approve":
+                reasons.append("#%d decision %s" % (aid, decision))
+            elif ahash != expected:
+                reasons.append("#%d action_hash mismatch" % aid)
+            elif consumed_at is not None:
+                reasons.append("#%d already consumed" % aid)
+            elif expires_at <= now:
+                reasons.append("#%d expired %s" % (aid, expires_at))
+            else:
+                approval_id = aid
+                break
+        if approval_id is None:
+            raise Denied(
+                "high risk (%s) requires a valid approval for %s; %s"
+                % (", ".join(hits[:5]), sha[:12], "; ".join(reasons) or "none recorded")
+            )
+        cur = conn.execute(
+            "UPDATE approval SET consumed_at=? WHERE approval_id=? AND consumed_at IS NULL",
+            (now, approval_id),
+        )
+        if cur.rowcount != 1:
+            raise Denied("approval #%d could not be consumed" % approval_id)
+
+    # Evidence rows are written first, inside the open transaction; they are committed only
+    # if the push below succeeds (the caller rolls back on any Denied).
+    conn.execute(
+        "INSERT INTO merge_record (change_id, repo, sha, previous_main, merged_at, reviewer_agent,"
+        " author_agent, evidence) VALUES (?,?,?,?,?,?,?,?)",
+        (change_id, repo, sha, main_sha, hc.now(), reviewer, author, evidence),
+    )
+    conn.execute("UPDATE change_request SET state='merged' WHERE change_id=?", (change_id,))
+
+    env = {k: v for k, v in os.environ.items() if k != "HARBOR_VIA_SSH" and not k.startswith("GIT_")}
+    env["HARBOR_AGENT"] = COORDINATOR
+    env["HARBOR_REPO"] = repo
+    r = subprocess.run(
+        ["git", "--git-dir", bare, "push", "--porcelain", bare, "%s:%s" % (sha, mref)],
+        env=env, capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        detail = " ".join((r.stderr or r.stdout).split())[-300:]
+        raise Denied("push to %s rejected: %s" % (mref, detail))
+    if rev(bare, mref) != sha:
+        raise Denied("push reported success but %s is not at %s" % (mref, sha[:12]))
+
+    return {
+        "merged": True, "change_id": change_id, "repo": repo, "sha": sha, "previous_main": main_sha,
+        "risk": risk, "approval_id": approval_id, "reviewer_agent": reviewer, "author_agent": author,
+        "evidence": evidence, "owner_approval_id": owner_id,
+    }
+
+
+# ---------------------------------------------------------------- create-repo (task 0039)
+
+# Names a NEW repository may have: lowercase letters, digits and inner dashes, at most 63
+# characters. Stricter than REPO_RE (no dots, no leading/trailing dash): a folder name is
+# turned into this form by the coordinator, and nothing here may look like a path or ".git".
+CREATE_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+# The one unix user that may READ the bare repos through ACL entries (bootstrap-harbor.sh READER).
+DEFAULT_REPO_READER = "miniowner"
+READER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+HOOK_NAMES = ("update", "post-receive")
+CHMOD = "/bin/chmod"
+
+
+def repo_reader() -> str:
+    """HARBOR_REPO_READER exists for tests only: harbor-shell's door passes a clean environment
+    without it, and sudo resets the environment, so on the mini this is always miniowner."""
+    reader = os.environ.get("HARBOR_REPO_READER") or DEFAULT_REPO_READER
+    if not READER_RE.match(reader):
+        raise Denied("invalid repo reader %r" % reader)
+    return reader
+
+
+def _hook_sources():
+    """The installed hooks next to harbor-merge (<HERE>/hooks/<name>), checked like the install
+    directory: a regular file owned by harbor, not group/world writable. A repo without its
+    hooks would accept any push, so a missing or untrusted hook fails closed."""
+    out = []
+    uid = os.geteuid()
+    for name in HOOK_NAMES:
+        path = os.path.join(HERE, "hooks", name)
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            raise Denied("hook %s missing: %s" % (name, exc.strerror)) from None
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_mode & 0o022:
+            raise Denied("hook %s is not a regular harbor-owned file without group/world write" % path)
+        if not st.st_mode & 0o100:
+            raise Denied("hook %s is not executable" % path)
+        out.append((name, path))
+    return out
+
+
+def _chmod(args, paths) -> None:
+    """Run /bin/chmod on paths in batches (a big repo has many objects)."""
+    paths = list(paths)
+    for i in range(0, len(paths), 200):
+        r = subprocess.run([CHMOD] + list(args) + paths[i:i + 200], capture_output=True, text=True,
+                           env={"PATH": "/usr/bin:/bin"}, check=False)
+        if r.returncode != 0:
+            raise Denied("chmod %s failed: %s" % (" ".join(args), " ".join(r.stderr.split())[-200:]))
+
+
+def _secure_repo(bare: str, reader: str) -> None:
+    """Same layout as bootstrap-harbor.sh gives every existing repo: hooks symlinked to the
+    installed ones, core.sharedRepository 0600, no group/world access, and read-only ACL entries
+    for `reader` (inherited by objects and refs git creates later)."""
+    for name, src in _hook_sources():
+        dest = os.path.join(bare, "hooks", name)
+        if os.path.islink(dest) and os.readlink(dest) == src:
+            continue  # already right: never leave a window without the hook
+        # Make the new symlink under a temporary name, then rename it over dest (atomic: a push
+        # at any instant sees the old hook or the new one, never none). rename replaces a file or
+        # symlink itself and never writes through it.
+        tmp = "%s.tmp-%d" % (dest, os.getpid())
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        os.symlink(src, tmp)
+        try:
+            os.rename(tmp, dest)
+        except BaseException:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            raise
+    git(bare, "config", "core.sharedRepository", "0600")
+    dir_ace = "user:%s allow list,search,readattr,readextattr,readsecurity" % reader
+    file_ace = "user:%s allow read,readattr,readextattr,readsecurity" % reader
+    _chmod(["-R", "go-rwx"], [bare])
+    _chmod(["-RN"], [bare])  # harbor owns the whole tree and sets no other ACLs: start clean
+    dirs, files = [], []
+    for root, dnames, fnames in os.walk(bare):
+        dirs.append(root)
+        for f in fnames:
+            p = os.path.join(root, f)
+            if not os.path.islink(p):  # the hook symlinks: chmod would follow them
+                files.append(p)
+        dnames[:] = [d for d in dnames if not os.path.islink(os.path.join(root, d))]
+    _chmod(["+a", dir_ace + ",directory_inherit"], dirs)
+    _chmod(["+a", file_ace + ",file_inherit,directory_inherit,only_inherit"], dirs)
+    if files:
+        _chmod(["+a", file_ace], files)
+
+
+def _seed_main(bare: str, repo: str, branch: str, sha: str):
+    """Create main ONCE from a worker's onboarding branch (the folder's existing main, pushed with
+    the worker's gateway key). Returns True if main was created now, False if it was already at
+    sha (idempotent). Main never moves here once it exists: later changes go through review."""
+    if not BRANCH_RE.match(branch) or not hc.worker_ref_ok("refs/heads/" + branch):
+        raise Denied("invalid seed branch (must be task/<name>): %r" % branch)
+    if not SHA_RE.match(sha or ""):
+        raise Denied("seed sha must be a full 40-character lowercase hex commit id")
+    mref = main_ref(bare)
+    current = rev(bare, mref)
+    if current == sha:
+        return False
+    if current is not None:
+        raise Denied("%s already exists at %s; a repo is seeded only once" % (mref, current[:12]))
+    tip = rev(bare, "refs/heads/" + branch)
+    if tip != sha:
+        raise Denied("seed branch %s tip %s != %s" % (branch, (tip or "missing")[:12], sha[:12]))
+    owner = branch_owner(repo, branch)
+    if owner is None:
+        raise Denied("seed branch %s has no gateway owner" % branch)
+    require_gateway_identity(owner, "seed author")  # a worker key pushed it through harbor-shell
+    env = {k: v for k, v in os.environ.items() if k != "HARBOR_VIA_SSH" and not k.startswith("GIT_")}
+    env["HARBOR_AGENT"] = COORDINATOR  # the update hook lets only the local coordinator create main
+    env["HARBOR_REPO"] = repo
+    r = subprocess.run(["git", "--git-dir", bare, "push", "--porcelain", bare, "%s:%s" % (sha, mref)],
+                       env=env, capture_output=True, text=True)
+    if r.returncode != 0:
+        raise Denied("seeding %s rejected: %s" % (mref, " ".join((r.stderr or r.stdout).split())[-300:]))
+    if rev(bare, mref) != sha:
+        raise Denied("seed push reported success but %s is not at %s" % (mref, sha[:12]))
+    return True
+
+
+def cmd_create_repo(conn, a) -> dict:
+    """harbor-merge create-repo <name> [--seed-branch task/<x> --seed-sha <sha>]
+
+    Folder projects (task 0039): create the authoritative bare repo <repos>/<name>.git with the
+    same hooks, permissions and ACLs as the existing repos. Idempotent: an existing repo is left
+    with its contents and gets the same hooks/permissions again. No GitHub mirror target is
+    written (optional, added later by hand like agent-harbor's). With --seed-branch/--seed-sha,
+    main is created from that worker branch if (and only if) main does not exist yet.
+    Never from a worker identity: workers reach harbor only through git (harbor-shell)."""
+    _require_not_worker("a repository")
+    name = a.repo
+    if not CREATE_NAME_RE.match(name or ""):
+        raise Denied("invalid new repo name %r (lowercase letters, digits, inner dashes, max 63)" % name)
+    if (a.seed_branch is None) != (a.seed_sha is None):
+        raise Denied("--seed-branch and --seed-sha go together")
+    reader = repo_reader()
+    base = hc.repos_dir()
+    if not os.path.isdir(base):
+        raise Denied("repos dir missing: %s" % base)  # never create a substitute
+    path = os.path.join(base, name + ".git")
+    created = False
+    if hc.canonical_repo(name, base) == name:
+        r = git(path, "rev-parse", "--is-bare-repository", check=False)
+        if r.returncode != 0 or r.stdout.strip() != "true":
+            raise Denied("%s exists but is not a bare repository" % path)
+    elif os.path.lexists(path):
+        raise Denied("%s exists but is not a plain directory with exactly that name" % path)
+    else:
+        # Build under a hidden temporary name (harbor-shell and canonical_repo never resolve a
+        # name starting with "."), secure it, then rename into place: a half-made repo without
+        # hooks is never reachable.
+        tmp = os.path.join(base, ".create-%s-%d.git" % (name, os.getpid()))
+        if os.path.lexists(tmp):
+            raise Denied("temporary path exists: %s" % tmp)
+        try:
+            r = subprocess.run(["git", "init", "-q", "--bare", "-b", "main", tmp], capture_output=True,
+                               text=True, env={k: v for k, v in os.environ.items()
+                                               if not k.startswith("GIT_")})
+            if r.returncode != 0:
+                raise Denied("git init failed: %s" % " ".join(r.stderr.split())[-200:])
+            _secure_repo(tmp, reader)
+            if os.path.lexists(path):
+                raise Denied("%s appeared while it was being created" % path)
+            os.rename(tmp, path)
+        except BaseException:
+            if os.path.isdir(tmp) and not os.path.islink(tmp):
+                subprocess.run(["/bin/rm", "-rf", "--", tmp], capture_output=True, check=False)
+            raise
+        created = True
+    if not created:
+        _secure_repo(path, reader)
+    seeded = False
+    if a.seed_branch is not None:
+        seeded = _seed_main(path, name, a.seed_branch, a.seed_sha)
+        if seeded:
+            _secure_repo(path, reader)  # new objects/refs: make sure the reader ACLs cover them
+    return {"repo": name, "created": created, "seeded": seeded, "path": path,
+            "hooks": list(HOOK_NAMES), "main": rev(path, main_ref(path)), "reader": reader}
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def build_parser(sub_name):
+    p = argparse.ArgumentParser(prog="harbor-merge " + (sub_name or ""), allow_abbrev=False)
+    if sub_name is None:
+        p.add_argument("repo")
+        p.add_argument("branch")
+        p.add_argument("sha")
+        return p, cmd_merge, "merge"
+    if sub_name == "open-change":
+        p.add_argument("repo")
+        p.add_argument("branch")
+        p.add_argument("--task-id", default=None)
+        p.add_argument("--author", default=None, help="cross-checked against the branch owner")
+        return p, cmd_open_change, sub_name
+    if sub_name == "create-repo":
+        p.add_argument("repo")
+        p.add_argument("--seed-branch", default=None, help="worker branch holding the folder's main")
+        p.add_argument("--seed-sha", default=None, help="exact tip of --seed-branch")
+        p.set_defaults(branch=None, sha=None)  # audited like the other subcommands
+        return p, cmd_create_repo, sub_name
+    p.add_argument("repo")
+    p.add_argument("branch")
+    p.add_argument("sha")
+    if sub_name == "record-review":
+        p.add_argument("verdict", choices=["approve", "request_changes"])
+        p.add_argument("--reviewer", default=None, help="cross-checked against the review branch owner")
+        p.add_argument("--findings", default=None)
+        return p, cmd_record_review, sub_name
+    if sub_name == "record-test":
+        p.add_argument("result", choices=["pass", "fail"])
+        p.add_argument("command")
+        p.add_argument("--agent", default=None, help="cross-checked against the review branch owner")
+        g = p.add_mutually_exclusive_group()
+        g.add_argument("--output-hash", default=None)
+        g.add_argument("--output-file", default=None)
+        for kind in ("passed", "failed", "skipped"):  # evidence only: `result` decides
+            p.add_argument("--%s-count" % kind, type=int, default=None)
+        return p, cmd_record_test, sub_name
+    if sub_name == "record-approval":
+        p.add_argument("decided_by")
+        p.add_argument("--ttl-seconds", type=int, default=DEFAULT_APPROVAL_TTL)
+        p.add_argument("--deny", action="store_true")
+        return p, cmd_record_approval, sub_name
+    if sub_name == "record-owner-approval":
+        p.add_argument("decided_by")
+        p.add_argument("--ttl-seconds", type=int, default=DEFAULT_APPROVAL_TTL)
+        return p, cmd_record_owner_approval, sub_name
+    if sub_name == "action-hash":
+        return p, None, sub_name
+    if sub_name == "evaluate":
+        p.add_argument("--no-review", action="store_true",
+                       help="skip the evidence checks: what an owner override would merge")
+        return p, cmd_evaluate, sub_name
+    return None, None, None
+
+
+SUBCOMMANDS = ("open-change", "record-review", "record-test", "record-approval",
+               "record-owner-approval", "action-hash", "evaluate", "project-docs", "create-repo")
+
+
+def main(argv) -> int:
+    sub = argv[0] if argv and argv[0] in SUBCOMMANDS else None
+    if sub == "project-docs":  # read-only, no evidence, no database
+        p = argparse.ArgumentParser(prog="harbor-merge project-docs", allow_abbrev=False)
+        p.add_argument("repo")
+        a = p.parse_args(argv[1:])
+        try:
+            print(json.dumps(project_docs(a.repo), sort_keys=True))
+            return 0
+        except Exception as exc:  # noqa: BLE001 - fail closed
+            reason = str(exc) if isinstance(exc, Denied) else "internal error: %s" % type(exc).__name__
+            sys.stderr.write("harbor-merge: denied: %s\n" % reason)
+            return 1
+    parser, func, action = build_parser(sub)
+    args = parser.parse_args(argv[1:] if sub else argv)  # exits 2 on usage errors
+    if action == "action-hash":
+        print(action_hash(args.repo, args.branch, args.sha))
+        return 0
+    args.change_id = None
+    conn = None
+    try:
+        conn = open_agent_db()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            result = func(conn, args)
+        except Exception:
+            conn.execute("ROLLBACK")
+            raise
+        cid = result.get("change_id")
+        audit(conn, action, "allowed", json.dumps(result, sort_keys=True), args.repo, args.branch,
+              getattr(args, "sha", None), cid)
+        conn.execute("COMMIT")
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except Exception as exc:  # noqa: BLE001 - fail closed on anything
+        reason = str(exc) if isinstance(exc, Denied) else "internal error: %s: %s" % (
+            type(exc).__name__, exc)
+        if conn is not None:
+            audit(conn, action, "denied", reason, getattr(args, "repo", None),
+                  getattr(args, "branch", None), getattr(args, "sha", None), args.change_id)
+        sys.stderr.write("harbor-merge: denied: %s\n" % reason)
+        return 1
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

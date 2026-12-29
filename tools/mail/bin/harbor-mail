@@ -1,0 +1,76 @@
+#!/bin/zsh
+# harbor-mail (catalog entry tools/mail; the design notes, 6.2, 6.3; OPERATIONS 25).
+#   harbor-mail recent [--days 1-400] (over 7 needs --query) [--query TEXT] [--limit N]
+#                                                                 headers, allowlisted accounts, inbox
+#   harbor-mail read --message-id ID                              one body, fenced as untrusted data
+#   harbor-mail draft | hash | body ...                           through the harbor-mac helper
+#   harbor-mail send --approval A ...                             only with an approved, unused approval
+#                                                                 (risky item 1; the email path creates them)
+#   harbor-mail send-html | check-smtp ...                        formatted email (Markdown body): sent by
+#                                                                 harbor-mac 1.3.0+ over iCloud SMTP, approved
+#                                                                 like send (task 0073, release 2 review B1)
+#   harbor-mail hash-html | preview-html ...                      the payload hash / the HTML it will be (Python,
+#                                                                 same converter as the helper's)
+#   harbor-mail auth --message-id ID                              verdict legitimate | spam with reasons (no action)
+#   harbor-mail junk | unjunk --message-id ID                     to Junk / back to the Inbox (harbor-mac 1.5)
+#   harbor-mail block | unblock --address A                       Mail rule + triage filter (harbor-mac 1.5)
+#   harbor-mail unsubscribe --message-id ID                       only for a legitimate verdict (safety rule)
+#   harbor-mail delete [--approval A] --message-id ID             to Trash; ALWAYS an approval first
+#   harbor-mail pending                                           run queued mail actions ([Undo], triage)
+#                                                                 (task 0103 X1: agent_harbor.worker.mail_actions_worker)
+# Reading uses the Mail store reader (no AppleEvents); drafting and sending use harbor-mac, which
+# enforces its own rules. JSON out; exit 3 = not set up / not authorized (needs a setup session).
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+app=$HOME/agent-harbor
+case ${1:-} in
+  send-html|check-smtp)
+    # release 2 review B1: the helper sends (it alone can read the SMTP credential) and re-checks
+    # the approval like `mail send`. An older helper has no such command: say "not set up".
+    helper=$app/libexec/harbor-mac
+    if [[ ! -x $helper ]]; then
+      print -r -- '{"ok": false, "error": "not_installed", "service": "mail", "message": "harbor-mac is not installed; needs the supervised setup session"}'
+      exit 3
+    fi
+    out=$($helper version 2>/dev/null) || true
+    if [[ $out =~ '"version" *: *"([0-9]+)\.([0-9]+)\.([0-9]+)"' ]] && (( match[1] * 1000000 + match[2] * 1000 + match[3] >= 1003000 )); then
+      exec $helper mail "$@"
+    fi
+    print -r -- '{"ok": false, "error": "helper_too_old", "service": "mail", "message": "Formatted email needs harbor-mac 1.3.0 (installed in the next setup session). Tell the owner, or send it as plain text (format text)."}'
+    exit 3
+    ;;
+  hash-html|preview-html)
+    # task 0073: the payload hash and a preview of the HTML (agent_harbor.mail_html; no sending here)
+    py=$app/venv/bin/python
+    if [[ ! -x $py ]]; then
+      print -r -- '{"ok": false, "error": "not_installed", "message": "app venv missing"}'
+      exit 3
+    fi
+    sub=${1%-html}
+    shift
+    exec $py -I -m agent_harbor.mail_html $sub "$@"
+    ;;
+  auth|junk|unjunk|block|unblock|unsubscribe|delete|pending)
+    # task 0103 X1: mail actions (the rules in agent_harbor.mail_actions; the helper calls inside)
+    py=$app/venv/bin/python
+    if [[ ! -x $py ]]; then
+      print -r -- '{"ok": false, "error": "not_installed", "message": "app venv missing"}'
+      exit 3
+    fi
+    exec $py -I -m agent_harbor.worker.mail_actions_worker "$@"
+    ;;
+  recent|read)
+    py=$app/venv/bin/python
+    if [[ ! -x $py ]]; then
+      print -r -- '{"ok": false, "error": "not_installed", "message": "app venv missing"}'
+      exit 3
+    fi
+    exec $py -I -m agent_harbor.engine.tool_cli mail "$@"
+    ;;
+esac
+helper=$app/libexec/harbor-mac
+if [[ ! -x $helper ]]; then
+  print -r -- '{"ok": false, "error": "not_installed", "service": "mail", "message": "harbor-mac is not installed; needs the supervised setup session"}'
+  exit 3
+fi
+exec $helper mail "$@"

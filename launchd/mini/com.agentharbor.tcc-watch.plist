@@ -1,0 +1,79 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  TCC prompt watcher, every 60 s: reads tccd AUTHREQ_PROMPTING events from the unified log and
+  alerts (Pushover priority 1 + Telegram), de-duplicated. Read-only; never touches HomeData.
+  Runs on the granted Python too, so it can never itself be the cause of a prompt.
+  Common to every Agent Harbor job on the mini (WP1, 2026-10-26): a LaunchAgent of miniowner
+  in gui/501 (never a LaunchDaemon, never a session-less user). The Python that runs is the venv
+  in /Users/miniowner/agent-harbor/venv, whose bin/python resolves to the Full Disk Access-granted
+  ~/.local/share/uv/python/cpython-3.12.12-macos-aarch64-none/bin/python3.12 (checked by
+  scripts/install-mini.sh). DISABLE_AUTOUPDATER=1: a new Claude Code binary would have no Full
+  Disk Access. TMPDIR and UV_CACHE_DIR are on the internal disk (~/.cache is a link to HomeData).
+  No UserName: the plist lives in ~/Library/LaunchAgents and runs as its owner.
+  No NumberOfProcesses: it is RLIMIT_NPROC, counted over ALL processes of the user
+  (the design notes). Installed and (re)loaded only by scripts/install-mini.sh.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentharbor.tcc-watch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/miniowner/agent-harbor/venv/bin/python</string>
+    <string>-I</string>
+    <string>/Users/miniowner/agent-harbor/bin/harbor-tcc-watch</string>
+    <string>--app-root</string>
+    <string>/Users/miniowner/agent-harbor</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/miniowner/.local/bin:/Users/miniowner/agent-harbor/venv/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/miniowner</string>
+    <key>DISABLE_AUTOUPDATER</key>
+    <string>1</string>
+    <key>TMPDIR</key>
+    <string>/Users/miniowner/agent-harbor/tmp/</string>
+    <key>UV_CACHE_DIR</key>
+    <string>/Users/miniowner/agent-harbor/.cache/uv</string>
+    <key>UV_PYTHON_DOWNLOADS</key>
+    <string>never</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+  </dict>
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>WorkingDirectory</key>
+  <string>/Users/miniowner/agent-harbor</string>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/tcc-watch.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/tcc-watch.log</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>256</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>512</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+</dict>
+</plist>

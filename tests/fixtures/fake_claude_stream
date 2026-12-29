@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Fake `claude` for the task 0134 streaming tests: `-p --output-format stream-json --verbose
+--include-partial-messages` in the shape Claude Code 2.1.311 printed in the WP0 probe (system/init,
+stream_event message_start / content_block_start / content_block_delta / content_block_stop /
+message_stop, assistant, result). Without stream-json it answers like the plain fake (json).
+
+Prompt "please hang": starts a child (`sleep 60`), writes "<pid> <child pid>" to FAKE_CLAUDE_PIDFILE,
+streams one text delta, then sleeps (the Stop tests kill the process group).
+FAKE_STREAM_DELAY: seconds between events (default 0.01). FAKE_CLAUDE_ARGV: file that gets argv as JSON.
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+import uuid
+
+argv = sys.argv[1:]
+if argv == ["--version"]:
+    print("2.1.311 (Claude Code)")
+    sys.exit(0)
+if os.environ.get("FAKE_CLAUDE_ARGV"):
+    with open(os.environ["FAKE_CLAUDE_ARGV"], "a") as f:
+        f.write(json.dumps(argv) + "\n")
+prompt = argv[argv.index("-p") + 1].strip()
+session = str(uuid.uuid4())
+delay = float(os.environ.get("FAKE_STREAM_DELAY", "0.01"))
+streaming = "stream-json" in argv
+result = {
+    "type": "result", "subtype": "success", "is_error": False, "duration_ms": 900, "num_turns": 2,
+    "result": "Hola mundo. Listo.", "session_id": session, "total_cost_usd": 0.002,
+    "usage": {"input_tokens": 3, "output_tokens": 9},
+}
+if not streaming:
+    print(json.dumps(result))
+    sys.exit(0)
+
+
+def emit(obj, pause=True):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+    if pause:
+        time.sleep(delay)
+
+
+def ev(e, parent=None):
+    emit({"type": "stream_event", "event": e, "session_id": session, "parent_tool_use_id": parent})
+
+
+def text_delta(i, t):
+    ev({"type": "content_block_delta", "index": i, "delta": {"type": "text_delta", "text": t}})
+
+
+emit({"type": "system", "subtype": "init", "session_id": session, "tools": ["Bash"]})
+if prompt == "please hang":
+    child = subprocess.Popen(["/bin/sleep", "60"])
+    with open(os.environ["FAKE_CLAUDE_PIDFILE"], "w") as f:
+        f.write("%d %d" % (os.getpid(), child.pid))
+    ev({"type": "message_start", "message": {"id": "m1"}})
+    ev({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+    text_delta(0, "Empiezo a revisar")
+    time.sleep(60)
+    sys.exit(0)
+
+ev({"type": "message_start", "message": {"id": "m1"}})
+ev({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+text_delta(0, "Hola")
+text_delta(0, " mundo.")
+sys.stdout.write('{"type": "stream_event", "event": {"type": "content_blo\n')  # a broken line
+ev({"type": "content_block_stop", "index": 0})
+ev({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "name": "Bash", "id": "t1"}})
+ev({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "{\"command\": \"ca"}})
+ev({"type": "content_block_delta", "index": 1, "delta": {"type": "input_json_delta", "partial_json": "l list --today\"}"}})
+ev({"type": "content_block_stop", "index": 1})
+# a sub-agent's text is never shown
+ev({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "SUBAGENT"}}, parent="t9")
+ev({"type": "message_stop"})
+emit({"type": "assistant", "message": {"content": [{"type": "text", "text": "Hola mundo."}]}, "session_id": session})
+ev({"type": "message_start", "message": {"id": "m2"}})
+ev({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})
+text_delta(0, " Listo.")
+ev({"type": "message_stop"})
+emit({"type": "rate_limit_event"})
+emit(result, pause=False)

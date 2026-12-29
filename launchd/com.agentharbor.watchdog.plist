@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  User LaunchAgent for owner on the MacBook: Agent Harbor watchdog every 10 minutes
+  (coordinator over Tailscale, Git gateway, worker LaunchAgent, newest pulled backup, hourly
+  iCloud pull, disk). Alerts through Pushover with the Keychain items pushover-claude-token and
+  pushover-user-key. TEMPLATE, not installed by any script. Install: the design notes.
+  No NumberOfProcesses: it is RLIMIT_NPROC, which macOS counts over ALL processes of the user,
+  not this job's, so a cap would let any other job of the same user starve this one of forks
+  (review P5-MEDIUM). Not set on any Agent Harbor plist (the design notes).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentharbor.watchdog</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/python3</string>
+    <string>/Users/laptopowner/agent-system/bin/harbor-watchdog</string>
+    <string>--role</string>
+    <string>macbook</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>600</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/Users/laptopowner/agent-system</string>
+  <key>StandardOutPath</key>
+  <string>/Users/laptopowner/agent-system/logs/watchdog.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/laptopowner/agent-system/logs/watchdog.log</string>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>256</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>512</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+</dict>
+</plist>

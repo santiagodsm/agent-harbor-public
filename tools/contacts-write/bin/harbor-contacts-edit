@@ -1,0 +1,62 @@
+#!/bin/zsh
+# harbor-contacts-edit (catalog entry tools/contacts-write; task 0067; OPERATIONS 13.5).
+#   harbor-contacts-edit get --id I | find --name Q         one contact / matches, with `modified`
+#   harbor-contacts-edit hash --input -                      payload hash of an add (or of an update
+#                                                            when the JSON has id + modified)
+#   harbor-contacts-edit add --approval A --input -          only with the owner's approval of the
+#   harbor-contacts-edit update --approval A --input -       exact change; there is no delete
+# Everything goes through the harbor-mac helper, which holds the Contacts grant and enforces the
+# approval itself. JSON out; exit 3 = not set up: helper missing, older than 1.2.0, or Contacts
+# not authorized (needs the supervised setup session).
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+helper=$HOME/agent-harbor/libexec/harbor-mac
+# Task 0085 (A4b, design 7.4): HARBOR_ACCESS_CONTACTS=read (set by the worker from the owner's setting
+# access.contacts.write false) allows only the read commands; any value but empty/full is read only.
+if [[ -n ${HARBOR_ACCESS_CONTACTS:-} && ${HARBOR_ACCESS_CONTACTS} != full ]]; then
+  case ${1:-} in
+    get|find|hash) ;;
+    *)
+      print -r -- '{"ok": false, "error": "refused", "access": "read", "message": "contacts is read only (the owner'\''s setting access.contacts.write)"}'
+      exit 4
+      ;;
+  esac
+fi
+case ${1:-} in
+  get|find|hash|add|update) ;;
+  *)
+    print -r -- '{"ok": false, "error": "usage", "message": "harbor-contacts-edit get | find | hash | add | update (contacts are never deleted)"}'
+    exit 2
+    ;;
+esac
+MIN_VERSION=1.2.0  # first helper with the Contacts commands (OPERATIONS 13.5)
+SETUP_MSG="Contacts editing isn't set up yet (needs the helper setup session)"
+not_set_up() {  # $1 = error code, $2 = detail (no secrets: versions and statuses only)
+  print -r -- "{\"ok\": false, \"error\": \"$1\", \"service\": \"contacts\", \"detail\": \"$2\", \"message\": \"$SETUP_MSG\"}"
+  exit 3
+}
+if [[ ! -x $helper ]]; then
+  not_set_up not_installed "harbor-mac is not installed"
+fi
+# Task 0071 (review fix 3): an older helper has no `contacts` commands and would answer with a usage
+# error, which reads like Shelly's mistake. Check its version and the Contacts grant first, so every
+# "not ready" case is the same exit 3 and the same plain message.
+out=$($helper version 2>/dev/null) || true
+ver=""
+if [[ $out =~ '"version" *: *"([0-9]+)\.([0-9]+)\.([0-9]+)"' ]]; then
+  ver="$match[1].$match[2].$match[3]"
+  have=$(( match[1] * 1000000 + match[2] * 1000 + match[3] ))
+else
+  have=0
+fi
+need=( ${(s:.:)MIN_VERSION} )
+if (( have < need[1] * 1000000 + need[2] * 1000 + need[3] )); then
+  not_set_up helper_too_old "installed helper ${ver:-unknown}, needs $MIN_VERSION or later"
+fi
+out=$($helper status 2>/dev/null) || true
+if [[ ! $out =~ '"contacts" *: *"authorized"' ]]; then
+  st=unknown
+  [[ $out =~ '"contacts" *: *"([a-z_]+)"' ]] && st=$match[1]
+  not_set_up not_authorized "Contacts access is $st"
+fi
+exec $helper contacts "$@"

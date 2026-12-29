@@ -1,0 +1,184 @@
+#!/bin/zsh
+# Nightly Agent Harbor backup. Runs as miniowner from the LaunchAgent com.agentharbor.backup
+# (gui domain, 03:15 daily). WP1 2026-10-26: plain encrypted files, nothing is ever mounted.
+#
+# 1. Writes BACKUP_PASSPHRASE from secrets.env into a transient 0600 file (no trailing newline),
+#    deleted on exit; never in argv or the log.
+# 2. harbor-backup builds, encrypts and VERIFIES the backup on the internal disk
+#    ($APP/tmp work space) and leaves it in the internal outbox ($APP/backups/outbox, newest 7),
+#    which the MacBook pull reads. The external drive is not touched in this step.
+# 3. Copies the verified file + sidecar to /Volumes/HomeData/agent-harbor/backups (newest 30).
+#    Every external-drive step (volume UUID check, mkdir, copy, hash check, prune) runs in a
+#    child with a hard time limit: if the drive hangs, the child is killed (or abandoned if the
+#    kernel will not let it die), the run reports "external drive not responding" and exits 2.
+#    Fail closed: wrong/missing volume UUID -> nothing is written, never a substitute directory.
+# 4. On failure: an Agent Harbor incident (task 0038). When the coordinator's /healthz says
+#    "ok": true and "incidents" >= 1, one JSON file goes to the incident spool
+#    ($APP/spool/incidents, `.tmp-*` then rename; service harbor_backup, the name selfheal uses,
+#    so both dedupe into one incident) and the coordinator posts it in the Telegram topic
+#    "Selfheal". Otherwise Pushover as before (Keychain items pushover-claude-token /
+#    pushover-user-key, priority 1, tokens passed to curl on stdin, never in argv), and the spool
+#    file is still written with "pushover": true when the spool directory exists.
+#
+# Exit: 0 ok; 1 backup failed (nothing new anywhere); 2 backup ok in the outbox but the copy to
+# the external drive failed. Every path is overridable by environment variable (tests).
+set -u
+setopt NO_NOMATCH
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+APP=${HARBOR_APP_ROOT:-$HOME/agent-harbor}
+BIN=${HARBOR_BIN:-$APP/bin}
+DATA=${HARBOR_DATA_DIR:-$APP/data}
+CONFIG=${HARBOR_CONFIG_DIR:-$APP/config}
+RUN=${HARBOR_RUN_DIR:-$APP/run}
+WORK=${HARBOR_WORK_DIR:-$APP/tmp}
+OUTBOX=${HARBOR_BACKUP_OUTBOX:-$APP/backups/outbox}
+OUTBOX_KEEP=${HARBOR_OUTBOX_RETENTION:-7}
+VOL=${HARBOR_VOLUME_PATH:-/Volumes/HomeData}
+UUID=${HARBOR_VOLUME_UUID:-00000000-1111-4222-8333-444444444444}
+DEST=${HARBOR_BACKUP_DEST:-$VOL/agent-harbor/backups}
+RETENTION=${HARBOR_BACKUP_RETENTION:-30}
+DRIVE_TIMEOUT=${HARBOR_DRIVE_TIMEOUT:-120}   # seconds for the whole external-drive step
+BACKUP_CMD=${HARBOR_BACKUP_CMD:-$BIN/harbor-backup}
+DISKUTIL=${HARBOR_DISKUTIL:-/usr/sbin/diskutil}
+CURL=${HARBOR_CURL:-/usr/bin/curl}
+SECURITY=${HARBOR_SECURITY_BIN:-/usr/bin/security}
+SEC=$CONFIG/secrets.env
+SPOOL=${HARBOR_INCIDENT_SPOOL:-$APP/spool/incidents}
+HEALTHZ=${HARBOR_HEALTHZ:-http://127.0.0.1:8740/healthz}
+
+log(){ print -r -- "$(date '+%F %T') harbor-backup-nightly: $*"; }
+
+keychain(){ $SECURITY find-generic-password -s "$1" -w 2>/dev/null; }
+
+# ---- Agent Harbor incident spool (the design notes and 16) ----
+# Same file format as selfheal's notify(). Fail-open: nothing here can stop the alert.
+json_str(){ local v=$1; v=${v//\\/\\\\}; v=${v//\"/\\\"}; v=${v//$'\n'/\\n}; v=${v//$'\t'/\\t}; v=${v//[[:cntrl:]]/ }; print -rn -- "\"$v\""; }
+harbor_up(){ local r; r=$(/usr/bin/curl -s -m 3 $HEALTHZ 2>/dev/null) || return 1
+  print -r -- "$r" | grep -qE '"ok": *true' && print -r -- "$r" | grep -qE '"incidents": *[1-9]'; }
+spool_incident(){ # message pushover(true|false) -> 0 when the file is in the spool
+  local id tmp
+  [[ -d $SPOOL && ! -L $SPOOL ]] || return 1   # created by the coordinator that reads it
+  id=$(date -u +%Y%m%dT%H%M%SZ)-harbor_backup-$$-$RANDOM
+  tmp=$SPOOL/.tmp-$id.json
+  ( umask 077; print -rn -- "{\"v\":1,\"id\":$(json_str $id),\"source\":\"harbor-backup\",\"service\":\"harbor_backup\",\"severity\":\"critical\",\"priority\":1,\"title\":\"Agent Harbor backup failed\",\"message\":$(json_str "${1[1,4000]}"),\"time\":\"$(date -u +%FT%TZ)\",\"check\":\"\",\"fix\":\"\",\"pushover\":$2}" > $tmp ) 2>/dev/null \
+    && mv -f $tmp $SPOOL/$id.json 2>/dev/null && return 0
+  rm -f $tmp 2>/dev/null; return 1
+}
+
+alert(){ # message
+  if harbor_up; then
+    spool_incident "$1" false && { log "alert -> Telegram (Agent Harbor incident spool)"; return 0; }
+    log "WARN incident spool write failed, using Pushover"
+    pushover_alert "$1" && return 0
+  else
+    # still spooled when possible: it shows up in Telegram once the coordinator is back, marked
+    # as already sent; if Pushover failed too, unmarked, so the coordinator's own fallback sends it
+    if pushover_alert "$1"; then spool_incident "$1" true; else spool_incident "$1" false; fi
+  fi
+  return 0
+}
+
+pushover_alert(){ # message -> 0 when Pushover accepted it
+  local msg=${1//\"/\'} token user
+  token=$(keychain pushover-claude-token) || token=""
+  user=$(keychain pushover-user-key) || user=""
+  if [[ -z $token || -z $user ]]; then log "WARN no Pushover keys in the Keychain; alert not sent"; return 1; fi
+  # Config on stdin keeps the tokens out of the process list.
+  print -r -- "form-string = \"token=$token\"
+form-string = \"user=$user\"
+form-string = \"title=Agent Harbor backup\"
+form-string = \"message=$msg\"
+form-string = \"priority=1\"
+url = \"https://api.pushover.net/1/messages.json\"" | $CURL -s -m 15 -K - >/dev/null || { log "WARN pushover alert failed"; unset token user; return 1; }
+  unset token user
+  return 0
+}
+
+fail(){ log "FAIL: $1"; alert "$1"; exit ${2:-1}; }
+
+# run_limited <seconds> <command...>: run in a child, wait at most <seconds>. 124 on timeout.
+# A child stuck in an unkillable syscall is abandoned (never waited for), so this never hangs.
+run_limited(){
+  local secs=$1 pid n=0
+  shift
+  "$@" &
+  pid=$!
+  while kill -0 $pid 2>/dev/null; do
+    if (( n >= secs * 10 )); then
+      kill -KILL $pid 2>/dev/null
+      return 124
+    fi
+    sleep 0.1
+    (( n++ ))
+  done
+  wait $pid
+}
+
+# copy_to_drive <file> <sidecar>: everything that touches the external drive. Runs as a child.
+copy_to_drive(){
+  local f=$1 sc=$2 got h1 h2 old
+  [[ -d $VOL ]] || { print -r -- "volume path $VOL missing (external drive not mounted?)"; return 3; }
+  got=$($DISKUTIL info -plist "$VOL" 2>/dev/null | /usr/bin/plutil -extract VolumeUUID raw -o - - 2>/dev/null)
+  [[ -n $got ]] || { print -r -- "could not read the volume UUID of $VOL"; return 3; }
+  [[ $got == $UUID ]] || { print -r -- "volume at $VOL has UUID $got, expected $UUID; refusing to write"; return 3; }
+  mkdir -p -m 700 -- $DEST || return 4
+  umask 077
+  for x in $f $sc; do
+    cp -p -- $x "$DEST/${x:t}.part" && mv -f -- "$DEST/${x:t}.part" "$DEST/${x:t}" || return 4
+  done
+  h1=$(/usr/bin/shasum -a 256 -- $f | awk '{print $1}')
+  h2=$(/usr/bin/shasum -a 256 -- "$DEST/${f:t}" | awk '{print $1}')
+  [[ -n $h1 && $h1 == $h2 ]] || { print -r -- "copy on the external drive does not match ($h2)"; return 4; }
+  # retention: newest $RETENTION backups of this format (name order = time order)
+  local -a all
+  all=($DEST/agent-harbor-*.tgz.enc(N:t))
+  if (( ${#all} > RETENTION )); then
+    for old in ${all[1,$(( ${#all} - RETENTION ))]}; do
+      rm -f -- "$DEST/$old" "$DEST/${old%%.*}.sha256"
+    done
+  fi
+  return 0
+}
+
+# ---- 1. transient passphrase file ----
+[[ -r $SEC ]] || fail "secrets file $SEC not readable"
+PASS=""
+while IFS= read -r line || [[ -n $line ]]; do
+  [[ $line == BACKUP_PASSPHRASE=* ]] && PASS=${line#BACKUP_PASSPHRASE=}
+done < $SEC
+[[ -n $PASS ]] || fail "BACKUP_PASSPHRASE is empty in $SEC"
+umask 077
+mkdir -p -m 700 -- $RUN $WORK $OUTBOX || fail "cannot create $RUN, $WORK or $OUTBOX"
+PF=$(mktemp "$RUN/backup-pass.XXXXXX") || fail "cannot create passphrase file"
+trap 'rm -f -- "$PF"' EXIT INT TERM
+printf '%s' "$PASS" > $PF
+unset PASS
+
+# ---- 2. build + verify on the internal disk ----
+log "start: data=$DATA config=$CONFIG outbox=$OUTBOX (keep $OUTBOX_KEEP) dest=$DEST (keep $RETENTION)"
+EXTRA=()
+[[ -n ${HARBOR_BACKUP_EXTRA:-} ]] && for d in ${(s.:.)HARBOR_BACKUP_EXTRA}; do EXTRA+=(--extra $d); done
+OUT=$($BACKUP_CMD --data-dir $DATA --config-dir $CONFIG --staging $OUTBOX --work-dir $WORK \
+      --passphrase-file $PF --retention $OUTBOX_KEEP "${EXTRA[@]}") \
+  || fail "harbor-backup exited non-zero (see backup.log); no new backup"
+rm -f -- $PF
+FILE=${OUT##*$'\n'}
+SIDE=${FILE:h}/${${FILE:t}%%.*}.sha256
+[[ -f $FILE && -f $SIDE ]] || fail "harbor-backup did not leave $FILE and its sidecar"
+log "verified on the internal disk: ${FILE:t}"
+
+# ---- 3. copy to the external drive (time-limited, fail closed) ----
+# output goes to a file, not a pipe: a $(...) would wait for an abandoned child forever
+MSGF=$RUN/drive-copy.msg
+run_limited $DRIVE_TIMEOUT copy_to_drive $FILE $SIDE > $MSGF 2>&1
+RC=$?
+MSG=$(head -c 500 $MSGF 2>/dev/null)
+if (( RC == 124 )); then
+  fail "external drive not responding: copy of ${FILE:t} gave up after ${DRIVE_TIMEOUT} s (the backup is safe in the internal outbox)" 2
+elif (( RC != 0 )); then
+  fail "copy of ${FILE:t} to $DEST failed: ${MSG:-exit $RC} (the backup is safe in the internal outbox)" 2
+fi
+log "copied to $DEST/${FILE:t}"
+log "done"
+exit 0

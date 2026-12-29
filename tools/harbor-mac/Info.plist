@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Embedded into the harbor-mac binary (__TEXT,__info_plist) by build.sh. TCC reads the bundle id
+     and the usage strings from here; keep CFBundleShortVersionString equal to VERSION in main.swift. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.agentharbor.harbor-mac</string>
+	<key>CFBundleName</key>
+	<string>harbor-mac</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.6.1</string>
+	<key>CFBundleVersion</key>
+	<string>1</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Agent Harbor's assistant Shelly reads your calendars and adds its own events only to the calendars you chose for it.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Agent Harbor's assistant Shelly reads your calendars and adds its own events only to the calendars you chose for it.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Agent Harbor's assistant Shelly reads your reminders and adds its own reminders only to the lists you chose for it.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>Agent Harbor's assistant Shelly reads your reminders and adds its own reminders only to the lists you chose for it.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Agent Harbor's assistant Shelly adds or edits a contact only after you approve the exact change. It never deletes contacts.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Agent Harbor's assistant Shelly saves drafts in Mail, sends a message or a text only after you approve it, and moves mail you asked her to handle to Junk or Trash.</string>
+</dict>
+</plist>

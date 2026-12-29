@@ -1,0 +1,81 @@
+# Agent Harbor settings. This is the one file to fill in.
+#
+#   mkdir -p ~/agent-harbor/config
+#   cp src/agent_harbor/harbor.example.toml ~/agent-harbor/config/harbor.toml
+#   chmod 600 ~/agent-harbor/config/harbor.toml
+#
+# Every value below is an example. The coordinator and the workers refuse to start while the
+# file is missing or still holds the example values marked REQUIRED. Passwords and tokens never go
+# here: they live in secrets.env and the macOS Keychain (docs/SETUP.md).
+# Keep your copy outside the repository. .gitignore also skips any file named harbor.toml.
+
+[owner]
+telegram_user_id = 1000000001      # REQUIRED. The only Telegram account the bot obeys.
+display_name = "Sam Rivera"        # REQUIRED. The name on the From line of your email.
+timezone = "America/Denver"        # Used when the Mac's own zone cannot be read.
+
+[mail]
+personal = "owner@example.com"     # REQUIRED. Default sender and the personal Google Drive account.
+icloud = "owner@icloud.example"    # REQUIRED. Sends formatted email and receives a copy of each one.
+work = "owner@work.example"        # Second account, or "" if you have none.
+
+[mac_mini]                         # The Mac that is always on
+user = "miniowner"               # REQUIRED. macOS short name of the account that runs everything.
+lan_host = "mac-mini.local"        # REQUIRED. Its Bonjour name.
+lan_subnets = ["192.168.4.0/22"]   # REQUIRED. Your home network. Requests from elsewhere are refused.
+tailscale_name = "mac-mini"        # Its Tailscale machine name.
+tailscale_ip = "100.64.0.10"       # REQUIRED. Its Tailscale address.
+tailnet_host = "mac-mini.tail0000.ts.net"           # REQUIRED. Its full Tailscale name.
+volume_uuid = "00000000-1111-4222-8333-444444444444"  # REQUIRED. External drive named HomeData.
+
+[macbook]                          # The second Mac
+user = "laptopowner"               # REQUIRED. macOS short name on that Mac.
+
+[github]
+user = "your-github-user"          # REQUIRED. Account that holds the mirrors of your repos.
+
+# School newsletters. Delete this whole section, children included, if you do not need it.
+[school]
+name = "Example Academy"
+domain = "school.example"                  # The school's site and the domain its email comes from.
+file_hosts = ["files.school-cms.example"]  # Where the site stores its PDFs.
+
+[[school.children]]
+key = "maya"
+name = "Maya"
+grade = "2"
+next_grade = "3"
+grade_page = "https://www.school.example/page/2nd-grade"
+newsletter_archive = "https://www.school.example/documents/elementary-school/2nd-grade/2nd-grade-teacher-newsletter-archives/10000001"
+
+[[school.children]]
+key = "stefanie"
+name = "Stefanie"
+grade = "4"
+next_grade = "5"
+grade_page = "https://www.school.example/page/4th-grade"
+
+# How the agent should write and work for you. Written once at the first start; after that, change
+# it from Telegram. Short lines, one rule each. An empty list is fine.
+[profile]
+identity = [
+  "Sam Rivera. Software engineer.",
+  "Answer in the language used.",
+]
+voice_en = [
+  "Answer first. Short by default.",
+  "Plain words, short sentences, concrete specifics.",
+]
+voice_es = ["Plain Spanish."]
+work_email = ["Only state confirmed facts."]
+personal_email = ["Only state confirmed facts."]
+chat = ["No greeting and no sign-off."]
+family = []
+long_form = ["One idea per paragraph."]
+do = ["Meeting summaries: outcome, key points, next step."]
+dont = ["No em dashes.", "No emojis."]
+signoffs = ['English emails: sign "Sam Rivera."', "WhatsApp and Telegram: no sign-off."]
+preferences = [
+  "Short answers; long only when asked for depth.",
+  "Never invent facts, sources or results. Say exactly what is uncertain.",
+]

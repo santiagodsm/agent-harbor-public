@@ -1,0 +1,18 @@
+#!/bin/zsh
+# harbor-tools (catalog entry tools/harbor-tools; the design notes, OPERATIONS 34, task 0074).
+#   harbor-tools new <name> --kind cli|mcp|skill [--description D]   scaffold your own tool or skill
+#   harbor-tools list | show <name> | enable <name> | disable <name> | remove <name>
+# The session sets HARBOR_TOOLS_PYTHON (the worker venv's Python), HARBOR_AGENT_TOOLS_DIR and
+# HARBOR_TOOLS_AGENT. JSON out; exit 2 usage, 4 refused, 6 not found.
+set -euo pipefail
+py=${HARBOR_TOOLS_PYTHON:-}
+if [[ -z $py ]]; then
+  for c in $HOME/agent-harbor/venv/bin/python $HOME/agent-system/worker-venv/bin/python; do
+    if [[ -x $c ]]; then py=$c; break; fi
+  done
+fi
+if [[ -z $py || ! -x $py ]]; then
+  print -r -- '{"ok": false, "error": "not_installed", "message": "worker Python not found (HARBOR_TOOLS_PYTHON)"}'
+  exit 3
+fi
+exec $py -I -m agent_harbor.worker.personal_tools "$@"

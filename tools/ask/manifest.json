@@ -1,0 +1,13 @@
+{
+  "name": "ask",
+  "description": "Ask-Owner: one question or one approval of an exact risky action, posted by Pilot in the task's Telegram topic. The task is parked at once and resumes in the same Claude session with his answer (the design notes).",
+  "version": "1.0.0",
+  "type": "mcp",
+  "enabled": true,
+  "agents": ["shelly", "inky", "family:*"],
+  "scopes": ["*"],
+  "mcp": {
+    "command": "${HARBOR_PYTHON}",
+    "args": ["-I", "${HARBOR_ENTRY_DIR}/server.py"]
+  }
+}

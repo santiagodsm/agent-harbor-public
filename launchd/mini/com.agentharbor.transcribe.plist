@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  transcribe-svc (harbor_transcribe; W12 2026-10-27, the design notes,
+  the design notes): the shared speech-to-text service. mlx-whisper large-v3-turbo in a
+  child process, one job at a time, MLX peak under 4 GB. Localhost API on 127.0.0.1:8746 only
+  (GET /v1/health for selfheal). It never invokes Claude Code, never calls MediaApp or Ollama
+  except one read-only status GET each, and never downloads a model (HF_HUB_OFFLINE=1; the cache
+  under models/hf on the internal disk is filled once at deploy with `fetch-model`).
+
+  Its own venv: ~/agent-harbor/venv-transcribe (the app plus the `transcribe` extra), built on the
+  same Full Disk Access Python as ~/agent-harbor/venv, so the coordinator/worker venv never carries
+  mlx/torch. Installed only by scripts/install-mini.sh (label `transcribe`, W11) after the first
+  deploy steps in OPERATIONS 22; selfheal entry by ops/selfheal/apply-transcribe-service.sh AFTER
+  the service is up and healthy (NIGHT_PLAN section 1, deploy step 3 exception for new services).
+
+  Same runtime as every Agent Harbor job on the mini: LaunchAgent of miniowner in gui/501,
+  DISABLE_AUTOUPDATER=1, TMPDIR and caches on the internal disk. ProcessType Background (design:
+  low priority). PATH includes /opt/homebrew/bin for ffmpeg/ffprobe. No NumberOfProcesses.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentharbor.transcribe</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/miniowner/agent-harbor/venv-transcribe/bin/python</string>
+    <string>-m</string>
+    <string>agent_harbor.transcribe</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/miniowner/agent-harbor/venv-transcribe/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/miniowner</string>
+    <key>DISABLE_AUTOUPDATER</key>
+    <string>1</string>
+    <key>TMPDIR</key>
+    <string>/Users/miniowner/agent-harbor/tmp/</string>
+    <key>UV_CACHE_DIR</key>
+    <string>/Users/miniowner/agent-harbor/.cache/uv</string>
+    <key>UV_PYTHON_DOWNLOADS</key>
+    <string>never</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>HARBOR_HOME</key>
+    <string>/Users/miniowner/agent-harbor</string>
+    <key>HARBOR_TRANSCRIBE_PORT</key>
+    <string>8746</string>
+    <key>HF_HUB_CACHE</key>
+    <string>/Users/miniowner/agent-harbor/models/hf/hub</string>
+    <key>HF_HUB_OFFLINE</key>
+    <string>1</string>
+    <key>HF_HUB_DISABLE_TELEMETRY</key>
+    <string>1</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/Users/miniowner/agent-harbor</string>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/transcribe.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/transcribe.err.log</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>1024</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>2048</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+</dict>
+</plist>

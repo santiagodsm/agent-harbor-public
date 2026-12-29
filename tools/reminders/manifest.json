@@ -1,0 +1,17 @@
+{
+  "name": "reminders",
+  "description": "Reminders app through harbor-mac; they show on Owner's iPhone. Read: harbor-reminders lists | list (--list L | --target default|family) [--include-completed]. Create without asking Owner: harbor-reminders create --title T --url harbor://action/<unique key> [--target family] [--due D] [--notes N] [--priority 0-9]. --target default (Recordatorios) is the normal one; family (Family) only for clearly family items. For any other list (Super, Farmacia...) use the engine's reminder_add instead: it picks the list, asks Owner when needed and applies the shared-list rules; never pass another --target yourself. List names come from ~/agent-harbor/config/harbor-mac-targets.json, never from you. After creating, say in your reply what you created (list, title, due) so Owner can ask you to undo it. harbor-reminders complete --id I and update --id I work only on reminders you created; never complete or change Owner's own. Exit 3 = no access (tell Owner), exit 4 = refused by policy. Create is an upsert: it first looks in the list for the same thing (same --key, or a similar open reminder) and updates your earlier reminder, or leaves Owner's own alone, instead of adding a second one; the JSON says \"upsert\": created|updated|unchanged|linked and a \"message\": repeat it. Pass --key matter/<n> when it belongs to a matter.",
+  "version": "1.4.0",
+  "type": "cli",
+  "enabled": true,
+  "agents": [
+    "shelly"
+  ],
+  "scopes": [
+    "personal"
+  ],
+  "secrets": [],
+  "cli": {
+    "path": "bin"
+  }
+}

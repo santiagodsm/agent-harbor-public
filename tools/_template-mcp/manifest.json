@@ -1,0 +1,15 @@
+{
+  "name": "_template-mcp",
+  "description": "Template (ignored: directories starting with _ are skipped). Copy to tools/<name>/ and edit.",
+  "version": "0.1.0",
+  "type": "mcp",
+  "enabled": false,
+  "agents": ["shelly", "inky"],
+  "scopes": ["*"],
+  "secrets": [{"env": "EXAMPLE_API_KEY", "keychain": "agent-harbor-example-api-key"}],
+  "mcp": {
+    "command": "${HARBOR_ENTRY_DIR}/server.py",
+    "args": [],
+    "env": {"EXAMPLE_MODE": "read-only"}
+  }
+}

@@ -1,0 +1,65 @@
+#!/usr/bin/python3
+"""Fake `harbor-mac` for awareness tests (task 0077): read commands only.
+
+Data comes from `fake-data.json` next to this script ({"calendars", "events", "lists",
+"reminders", "fail": {"cal events": "not_authorized"}, "sleep": {"cal events": 30}}); every call
+is appended to `calls.jsonl` there. Same argv shape as the real helper: `<group> <cmd> --input -`
+with the options as a JSON object on stdin. Exit codes as the real one: 0 ok, 3 not authorized,
+4 not found, 2 usage.
+"""
+import json
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def emit(obj, code=0):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.exit(code)
+
+
+def when(s):
+    if len(s) == 10:
+        s += "T00:00:00"
+    d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return d if d.tzinfo else d.astimezone()
+
+
+args = sys.argv[1:]
+name = " ".join(args[:2])
+params = json.loads(sys.stdin.read() or "{}") if "--input" in args else {}
+data = json.loads((HERE / "fake-data.json").read_text()) if (HERE / "fake-data.json").exists() else {}
+with open(HERE / "calls.jsonl", "a") as f:
+    f.write(json.dumps({"argv": args, "params": params}) + "\n")
+if name in (data.get("sleep") or {}):
+    time.sleep(float(data["sleep"][name]))
+if name in (data.get("fail") or {}):
+    emit({"ok": False, "error": data["fail"][name]}, 3)
+if name == "cal calendars":
+    emit({"ok": True, "calendars": data.get("calendars", [])})
+if name == "rem lists":
+    emit({"ok": True, "lists": data.get("lists", [])})
+if name == "cal events":
+    if "from" not in params or "to" not in params:
+        emit({"ok": False, "error": "usage"}, 2)
+    a, b = when(params["from"]), when(params["to"])
+    if (b - a).days > 366:
+        emit({"ok": False, "error": "usage", "message": "range longer than 366 days"}, 2)
+    cal = params.get("calendar")
+    evs = [
+        e for e in data.get("events", [])
+        if when(e["start"]) < b and when(e["end"]) > a and (cal is None or cal in (e.get("calendar"), e.get("calendar_id")))
+    ]
+    emit({"ok": True, "events": evs[:500], "truncated": len(evs) > 500})
+if name == "rem list":
+    want = params.get("list")
+    if want not in [x.get("title") for x in data.get("lists", [])] + [x.get("id") for x in data.get("lists", [])]:
+        emit({"ok": False, "error": "list_not_found"}, 4)
+    items = [r for r in data.get("reminders", []) if r.get("list") == want]
+    if not params.get("include-completed"):
+        items = [r for r in items if not r.get("completed")]
+    emit({"ok": True, "reminders": items[:500], "truncated": len(items) > 500})
+emit({"ok": False, "error": "usage", "message": f"fake: {name} not supported"}, 2)

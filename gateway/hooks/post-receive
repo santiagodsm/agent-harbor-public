@@ -1,0 +1,545 @@
+#!/usr/bin/python3
+"""Git `post-receive` hook: record branch ownership, audit accepted ref updates, and mirror
+the reviewed state of the repo to its GitHub targets.
+
+Reads "<old> <new> <ref>" lines from stdin. git calls post-receive only for refs it really
+updated, so this is where branch_owner claims are written (the `update` hook only checks):
+a worker that created a task/review branch claims it, a deleted branch loses its row.
+
+Mirroring (task 0030: a list of targets per repo). The authoritative bare repo stays primary;
+each target only receives refs/heads/<main> and refs/tags/*. Worker branches (task/*, review/*)
+are never published, so GitHub Actions only ever see reviewed main. Targets:
+
+  <GIT_DIR>/harbor-mirror   legacy, one line "github-agent-harbor:your-github-user/agent-harbor.git"
+                            (written by bootstrap-harbor.sh). Target name "github", deploy key
+                            ~/.ssh/github-deploy-<repo>, policy unchanged since task 0003:
+                            main is FORCED (the authoritative repo always wins on the owner's own
+                            mirror) and refs/tags/* is pruned within that namespace.
+  <GIT_DIR>/harbor-mirrors  more targets, one per line: "<name> <url> [option ...]"
+                            ('#' comments). name [a-z0-9][a-z0-9-]{0,31} without "--", unique.
+                            url: "<ssh alias>:<owner>/<repo>.git" or
+                            "git@github.com:<owner>/<repo>.git" only (no paths, no ext::, no
+                            https). Options: force, prune-tags (both OFF by default),
+                            key=<file in ~/.ssh> (default github-deploy-<repo>--<name>; the "--"
+                            keeps it apart from the legacy github-deploy-<repo> of any other
+                            repo). A target whose key file is missing is skipped ("MIRROR CONFIG"),
+                            never pushed with some other key. A shared repo (for example
+                            the example-org org repo, where other people push their own
+                            branches) uses no options: main is pushed fast-forward only, tags
+                            are added but never deleted, nothing else is ever touched.
+
+On every update of main (or a tag) a detached process pushes to every target, one after the
+other, each failure isolated (one target down never blocks the others or the primary push),
+then verifies `git ls-remote` main == authoritative main per target. A rejected non-fast-forward
+of main logs "MIRROR NON-FAST-FORWARD" (someone else moved main on that target; it is never
+force-pushed unless the target has `force`); any other mismatch logs "MIRROR DIVERGENCE". A tag
+the target refuses (it already has that tag name at another commit; tags are never overwritten)
+logs "MIRROR TAG REJECTED" and is not a main failure. All three send a Pushover alert when
+<config>/pushover.env exists (same kind and blocker at most every 6 h per target). No `--mirror`
+and no `--prune` except the legacy target's tag namespace.
+
+Safety net: any other accepted push (worker branches included) starts a re-sync at most every
+RESYNC_INTERVAL seconds per repo: targets whose main differs from the authoritative main, or that
+lack one of our tag names, get the normal push, so a push lost while GitHub was down is repaired
+on the next activity. A tag name the target has at another commit is not "missing" (it would only
+be refused again).
+
+Manual use, as harbor (one-time catch-up of a new target, or a re-sync):
+  post-receive --mirror <git_dir> <repo> [<target name>]
+  post-receive --resync <git_dir> <repo> [<target name>]
+Mirroring never blocks or fails the push; output lands in <HARBOR_LOG_DIR>/mirror.log.
+HARBOR_NO_MIRROR=1 skips it; HARBOR_MIRROR_FOREGROUND=1 runs it inline and HARBOR_SSH_DIR replaces
+~harbor/.ssh (tests only; harbor-shell passes neither).
+"""
+from __future__ import annotations
+
+import fcntl
+import os
+import pwd
+import re
+import shlex
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import harbor_common as hc  # noqa: E402
+
+ZERO = "0" * 40
+WORKER_NAMESPACES = ("refs/heads/task/", "refs/heads/review/")
+TARGET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
+KEY_FILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# Allowed target urls: an ssh alias from ~harbor/.ssh/config, or GitHub's own scp form. Every part
+# starts with a letter or digit, so nothing can be read by git or ssh as an option.
+_PART = r"[A-Za-z0-9][A-Za-z0-9._-]*"
+TARGET_URL_RES = (
+    re.compile(r"^%s:%s/%s\.git$" % (_PART, _PART, _PART)),
+    re.compile(r"^git@github\.com:%s/%s\.git$" % (_PART, _PART)),
+)
+RESYNC_INTERVAL = 900  # seconds between opportunistic re-syncs per repo
+GIT_TIMEOUT = 300  # one push or ls-remote never hangs a mirror run (and its lock) forever
+ALERT_REPEAT = 6 * 3600
+
+
+def git(git_dir: str, *args: str, check: bool = True, env=None,
+        timeout=None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "--git-dir", git_dir, *args], capture_output=True, text=True, check=check,
+        env=env, timeout=timeout,
+    )
+
+
+def protected_ref(git_dir: str) -> str:
+    r = git(git_dir, "symbolic-ref", "HEAD", check=False)
+    head = r.stdout.strip()
+    return head if r.returncode == 0 and head.startswith("refs/heads/") else "refs/heads/main"
+
+
+def record_ownership(conn, repo: str, agent: str, via_ssh: bool, updates) -> None:
+    """Claims for created worker refs, releases for deleted ones. One transaction."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for old, new, ref in updates:
+            if not ref.startswith(WORKER_NAMESPACES):
+                continue
+            if new == ZERO:
+                conn.execute(
+                    "DELETE FROM branch_owner WHERE repo=? AND lower(ref)=lower(?)", (repo, ref)
+                )
+            elif via_ssh and agent and agent != "coordinator":
+                # a created ref replaces any stale row (the update hook already verified there is
+                # no live owner other than this agent); an update keeps the existing claim
+                if old == ZERO:
+                    conn.execute(
+                        "DELETE FROM branch_owner WHERE repo=? AND lower(ref)=lower(?)", (repo, ref)
+                    )
+                conn.execute(
+                    "INSERT OR IGNORE INTO branch_owner (repo, ref, agent, created_at)"
+                    " VALUES (?,?,?,?)",
+                    (repo, ref, agent, hc.now()),
+                )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+# ---------------------------------------------------------------- mirroring
+
+
+def log_line(log_path: str, text: str) -> None:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write("%s %s\n" % (hc.now(), text))
+
+
+def pushover(title: str, message: str) -> str:
+    """Send an alert if <config>/pushover.env exists (PUSHOVER_APP_TOKEN, PUSHOVER_USER_KEY;
+    the old names PUSHOVER_TOKEN / PUSHOVER_USER are still accepted, see harbor_common)."""
+    path = os.path.join(hc.config_dir(), "pushover.env")
+    if not os.path.isfile(path):
+        return "no pushover.env, alert not sent"
+    with open(path, encoding="utf-8") as fh:
+        token, user = hc.pushover_credentials(fh.read())
+    if not token or not user:
+        return "pushover.env incomplete, alert not sent"
+    data = urllib.parse.urlencode(
+        {"token": token, "user": user, "title": title, "message": message, "priority": "1"}
+    ).encode()
+    try:
+        with urllib.request.urlopen("https://api.pushover.net/1/messages.json", data, timeout=20):
+            return "alert sent"
+    except Exception as exc:  # noqa: BLE001
+        return "alert failed: %s" % type(exc).__name__
+
+
+def alert_once(repo: str, name: str, kind: str, msg: str, blocker: str) -> str:
+    """Pushover, but one alert per target, kind and blocking state (the target's main sha, or
+    the refused tag names) at most every ALERT_REPEAT seconds: new merges and the re-sync safety
+    net retry while the problem lasts, and only a change in what blocks us is news. The state is
+    written only when the alert really went out."""
+    state = os.path.join(hc.log_dir(), "mirror-%s-%s-%s.alert" % (repo, name, kind))
+    key = "%s %s" % (kind, blocker)
+    try:
+        with open(state, encoding="utf-8") as fh:
+            last = fh.read()
+        if last == key and time.time() - os.path.getmtime(state) < ALERT_REPEAT:
+            return "alert already sent"
+    except OSError:
+        pass
+    result = pushover("Agent Harbor mirror", "%s: %s" % (kind, msg))
+    if result == "alert sent":  # not sent (no pushover.env, network error): retry next time
+        try:
+            with open(state, "w", encoding="utf-8") as fh:
+                fh.write(key)
+        except OSError:
+            pass
+    return result
+
+
+def harbor_home() -> str:
+    """The running user's real home. Not $HOME: when harbor's programs are started through sudo
+    without -H, $HOME is the caller's (the 2026-10-27 mirror.log showed /Users/miniowner)."""
+    try:
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        return os.path.expanduser("~")
+
+
+def valid_url(url: str) -> bool:
+    return any(r.match(url) for r in TARGET_URL_RES)
+
+
+def ssh_dir() -> str:
+    return os.environ.get("HARBOR_SSH_DIR") or os.path.join(harbor_home(), ".ssh")
+
+
+def mirror_targets(git_dir: str, repo: str):
+    """(targets, errors). targets: dicts name/url/force/prune_tags/key, legacy first. A bad line
+    or a target without its key file is skipped and reported, never guessed at."""
+    targets, errors = [], []
+    keys = ssh_dir()
+    legacy = os.path.join(git_dir, "harbor-mirror")
+    if os.path.isfile(legacy):
+        with open(legacy, encoding="utf-8") as fh:
+            url = fh.read().strip()
+        if valid_url(url):
+            targets.append({"name": "github", "url": url, "force": True, "prune_tags": True,
+                            "key": os.path.join(keys, "github-deploy-%s" % repo),
+                            "where": "harbor-mirror"})
+        elif url:
+            errors.append("harbor-mirror: unusable url")
+    listing = os.path.join(git_dir, "harbor-mirrors")
+    if os.path.isfile(listing):
+        with open(listing, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+        for n, raw in enumerate(lines, 1):
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            where = "harbor-mirrors line %d" % n
+            if len(parts) < 2:
+                errors.append("%s: expected '<name> <url> [options]'" % where)
+                continue
+            name, url, opts = parts[0], parts[1], parts[2:]
+            if not TARGET_NAME_RE.match(name) or "--" in name:
+                errors.append("%s: bad target name" % where)
+                continue
+            if any(t["name"] == name for t in targets):
+                errors.append("%s: duplicate target name %s" % (where, name))
+                continue
+            if not valid_url(url):  # no local paths, ext::, options or other transports
+                errors.append("%s: bad url" % where)
+                continue
+            t = {"name": name, "url": url, "force": False, "prune_tags": False,
+                 "key": os.path.join(keys, "github-deploy-%s--%s" % (repo, name)),
+                 "where": where}
+            ok = True
+            for o in opts:
+                if o == "force":
+                    t["force"] = True
+                elif o == "prune-tags":
+                    t["prune_tags"] = True
+                elif o.startswith("key=") and KEY_FILE_RE.match(o[4:]):
+                    t["key"] = os.path.join(keys, o[4:])
+                else:
+                    errors.append("%s: unknown option %s" % (where, o[:40]))
+                    ok = False
+            if ok:
+                targets.append(t)
+    # Never fall back to ssh's other keys: GitHub accepts any registered deploy key at login, so
+    # another repo's key would either fail the push or, worse, write with the wrong identity.
+    usable = []
+    for t in targets:
+        if os.path.isfile(t["key"]):
+            usable.append(t)
+        else:
+            errors.append("%s: deploy key %s missing, target %s skipped"
+                          % (t["where"], t["key"], t["name"]))
+    return usable, errors
+
+
+def target_env(target) -> dict:
+    env = dict(os.environ)
+    # Only this target's key, always (mirror_targets drops targets without one): GitHub accepts
+    # any registered deploy key at login and then refuses the repo, so a second key offered
+    # first would break the push. Keepalives end a stalled connection in ~1 min instead of
+    # holding the per-repo lock until GIT_TIMEOUT.
+    ssh = ["ssh", "-i", target["key"], "-o", "IdentitiesOnly=yes",
+           "-o", "BatchMode=yes", "-o", "ConnectTimeout=20",
+           "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+           "-o", "StrictHostKeyChecking=accept-new"]
+    env["GIT_SSH_COMMAND"] = " ".join(shlex.quote(a) for a in ssh)
+    return env
+
+
+def remote_main(git_dir: str, url: str, mref: str, env) -> str:
+    """The target's main sha, "" if unreadable or absent."""
+    ls = git(git_dir, "ls-remote", url, mref, check=False, env=env, timeout=GIT_TIMEOUT)
+    if ls.returncode == 0:
+        for line in ls.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[1] == mref:
+                return parts[0]
+    return ""
+
+
+def remote_tags(git_dir: str, url: str, env):
+    """The target's tag names (set), None if unreadable."""
+    ls = git(git_dir, "ls-remote", "--tags", "--refs", url, check=False, env=env,
+             timeout=GIT_TIMEOUT)
+    if ls.returncode != 0:
+        return None
+    return {p[1] for p in (line.split() for line in ls.stdout.splitlines())
+            if len(p) == 2 and p[1].startswith("refs/tags/")}
+
+
+def local_tags(git_dir: str):
+    r = git(git_dir, "for-each-ref", "--format=%(refname)", "refs/tags/", check=False)
+    return set(r.stdout.split())
+
+
+def push_rejections(porcelain: str):
+    """[(destination ref, summary)] of every rejected ref in `git push --porcelain` output.
+    Lines look like "!<TAB>refs/heads/main:refs/heads/main<TAB>[rejected] (non-fast-forward)";
+    a refused tag is "!<TAB>refs/tags/v1:refs/tags/v1<TAB>[rejected] (already exists)"."""
+    out = []
+    for line in porcelain.splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 3 and fields[0] == "!" and ":" in fields[1]:
+            out.append((fields[1].rsplit(":", 1)[1], fields[2].strip()))
+    return out
+
+
+def main_rejected(porcelain: str, mref: str):
+    """The non-fast-forward rejection of main ("[rejected] (non-fast-forward)" or "(fetch
+    first)"), or None. "[remote rejected]" (a hook or permission on the target) is not a
+    non-fast-forward and ends up as a divergence."""
+    for ref, why in push_rejections(porcelain):
+        if ref == mref and why.startswith("[rejected]"):
+            return why
+    return None
+
+
+def mirror_one(git_dir: str, repo: str, target, log_path: str) -> bool:
+    """Push main (+tags) to one target and verify. True when the target's main == ours."""
+    name, url = target["name"], target["url"]
+    label = "%s/%s" % (repo, name)
+    mref = protected_ref(git_dir)
+    env = target_env(target)
+    policy = ", ".join(p for p, on in (("force", target["force"]),
+                                       ("prune-tags", target["prune_tags"])) if on) or "ff-only"
+    log_line(log_path, "mirror %s -> %s start (%s + tags, %s)" % (label, url, mref, policy))
+    # Explicit refspecs only: main and refs/tags/*, never task/*, review/* or anyone else's
+    # branches. No --mirror ever. --prune only for a target configured with prune-tags, where the
+    # refspecs limit it to refs/tags/*.
+    args = ["push", "--porcelain"]
+    if target["prune_tags"]:
+        args.append("--prune")
+    args += [url, "%s%s:%s" % ("+" if target["force"] else "", mref, mref),
+             "refs/tags/*:refs/tags/*"]
+    try:
+        r = git(git_dir, *args, check=False, env=env, timeout=GIT_TIMEOUT)
+        out, rc = r.stdout + r.stderr, r.returncode
+    except subprocess.TimeoutExpired:
+        out, rc = "push timed out after %ds\n" % GIT_TIMEOUT, 124
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(out if out.endswith("\n") or not out else out + "\n")
+    rejections = push_rejections(out)
+    tags_refused = sorted((ref, why) for ref, why in rejections if ref.startswith("refs/tags/"))
+    # A push whose only rejected refs are tags updated everything else (git push is per ref):
+    # that is not a main failure; the tags get their own log line and alert below.
+    tags_only = rc != 0 and bool(tags_refused) and len(tags_refused) == len(rejections)
+    if rc == 0:
+        status = "ok"
+    elif tags_only:
+        status = "ok except %d refused tag(s)" % len(tags_refused)
+    else:
+        status = "FAILED"
+    log_line(log_path, "mirror %s %s" % (label, status))
+    if tags_refused:
+        names = ", ".join("%s %s" % (ref[len("refs/tags/"):], why) for ref, why in tags_refused)
+        msg = "%s: %s %s refused tag(s) %s; tags on the target are never overwritten" % (
+            repo, name, url, names[:400])
+        blocker = ",".join(ref for ref, _why in tags_refused)
+        log_line(log_path, "MIRROR TAG REJECTED %s; %s"
+                 % (msg, alert_once(repo, name, "tag-rejected", msg, blocker)))
+    rejected = None if target["force"] else main_rejected(out, mref)
+    local = git(git_dir, "rev-parse", "--verify", "-q", mref, check=False).stdout.strip()
+    try:
+        remote = remote_main(git_dir, url, mref, env)
+    except subprocess.TimeoutExpired:
+        remote = ""
+    if local != remote:
+        if rejected:
+            msg = "%s: %s main %s refused (%s); target main is %s, authoritative is %s; not " \
+                  "forced" % (repo, name, url, rejected, remote[:12] or "unreadable", local[:12])
+            log_line(log_path, "MIRROR NON-FAST-FORWARD %s; %s"
+                     % (msg, alert_once(repo, name, "non-fast-forward", msg, remote)))
+        else:
+            msg = "%s: mirror %s %s is %s, authoritative is %s" % (
+                repo, name, mref, remote[:12] or "unreadable", local[:12] or "missing")
+            log_line(log_path, "MIRROR DIVERGENCE %s; %s"
+                     % (msg, alert_once(repo, name, "divergence", msg, remote)))
+        return False
+    log_line(log_path, "mirror %s verified %s at %s" % (label, mref, local[:12]))
+    return rc == 0 or tags_only
+
+
+def mirror(git_dir: str, repo: str, only: str = None, resync: bool = False) -> int:
+    """Push to every target (or only the named one), each isolated. resync=True skips targets
+    whose main already equals ours (the safety net; no log line for them)."""
+    os.makedirs(hc.log_dir(), mode=0o700, exist_ok=True)
+    log_path = os.path.join(hc.log_dir(), "mirror.log")
+    targets, errors = mirror_targets(git_dir, repo)
+    for e in errors:
+        log_line(log_path, "MIRROR CONFIG %s: %s" % (repo, e))
+    if only:
+        targets = [t for t in targets if t["name"] == only]
+        if not targets:
+            log_line(log_path, "MIRROR CONFIG %s: no target named %s" % (repo, only))
+            return 1
+    # One mirror run per repo at a time: two quick merges launch two runs; the second waits and
+    # then pushes the current main (refs are read at push time, never taken from the hook input).
+    lock = open(os.path.join(hc.log_dir(), "mirror-%s.lock" % repo), "a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        failed = 0
+        mref = protected_ref(git_dir)
+        local = git(git_dir, "rev-parse", "--verify", "-q", mref, check=False).stdout.strip()
+        if not local:
+            if not resync:
+                log_line(log_path, "mirror %s: %s does not exist yet, nothing to mirror"
+                         % (repo, mref))
+            return 0
+        for t in targets:
+            try:
+                if resync:
+                    why = resync_reason(git_dir, t, mref, local)
+                    if not why:
+                        continue
+                    log_line(log_path, "mirror %s/%s resync: %s" % (repo, t["name"], why))
+                if not mirror_one(git_dir, repo, t, log_path):
+                    failed += 1
+            except Exception as exc:  # noqa: BLE001 - one target never stops the others
+                failed += 1
+                log_line(log_path, "MIRROR ERROR %s/%s: %s" % (repo, t["name"], exc))
+        return 1 if failed or errors else 0
+    finally:
+        lock.close()
+
+
+def resync_reason(git_dir: str, target, mref: str, local: str) -> str:
+    """Why the target needs the normal push, "" if it does not: its main differs, or one of our
+    tag names is missing there (or its tags are unreadable). A tag name the target has at
+    another commit is not missing: pushing would only be refused again."""
+    env = target_env(target)
+    if remote_main(git_dir, target["url"], mref, env) != local:
+        return "main differs"
+    theirs = remote_tags(git_dir, target["url"], env)
+    if theirs is None:
+        return "tags unreadable"
+    missing = local_tags(git_dir) - theirs
+    return "%d tag(s) missing" % len(missing) if missing else ""
+
+
+def resync_due(repo: str) -> bool:
+    """True at most once per RESYNC_INTERVAL per repo (the stamp is touched here)."""
+    stamp = os.path.join(hc.log_dir(), "mirror-%s.resync" % repo)
+    try:
+        if time.time() - os.path.getmtime(stamp) < RESYNC_INTERVAL:
+            return False
+    except OSError:
+        pass
+    with open(stamp, "a", encoding="utf-8"):
+        pass
+    os.utime(stamp, None)
+    return True
+
+
+def launch_mirror(git_dir: str, repo: str, updates) -> None:
+    if os.environ.get("HARBOR_NO_MIRROR"):
+        return
+    if not any(os.path.isfile(os.path.join(git_dir, f))
+               for f in ("harbor-mirror", "harbor-mirrors")):
+        return
+    os.makedirs(hc.log_dir(), mode=0o700, exist_ok=True)
+    mref = protected_ref(git_dir)
+    if any(ref == mref or ref.startswith("refs/tags/") for _o, _n, ref in updates):
+        mode = "--mirror"
+        resync_due(repo)  # a full run now also counts as the periodic re-sync
+    elif resync_due(repo):
+        mode = "--resync"  # worker branches are never mirrored; this only repairs main/tags
+    else:
+        return
+    args = ["/usr/bin/python3", os.path.realpath(__file__), mode, git_dir, repo]
+    if os.environ.get("HARBOR_MIRROR_FOREGROUND"):
+        subprocess.run(args, stdin=subprocess.DEVNULL, check=False)
+        return
+    subprocess.Popen(
+        args,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+
+
+def main() -> int:
+    git_dir = os.path.realpath(os.environ.get("GIT_DIR") or os.getcwd())
+    repo = hc.repo_of_git_dir(git_dir)
+    agent = os.environ.get("HARBOR_AGENT")
+    via_ssh = bool(os.environ.get("HARBOR_VIA_SSH"))
+    updates = []
+    for line in sys.stdin:
+        parts = line.split()
+        if len(parts) == 3:
+            updates.append(parts)
+    if repo is None:
+        sys.stderr.write("harbor: post-receive: repository name is not canonical\n")
+        return 0
+    conn = None
+    try:
+        conn = hc.open_db()
+        try:
+            record_ownership(conn, repo, agent, via_ssh, updates)
+        except Exception as exc:  # noqa: BLE001 - refs are written; report loudly
+            sys.stderr.write("harbor: ownership not recorded (branch is now unowned and locked): "
+                             "%s\n" % exc)
+            hc.audit("error", "ownership not recorded: %s" % exc, repo, agent, via_ssh, conn=conn)
+        for old, new, ref in updates:
+            hc.audit("accepted", "post-receive", repo, agent, via_ssh, ref, old, new, conn)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write("harbor: post-receive audit failed: %s\n" % exc)
+    finally:
+        if conn is not None:
+            conn.close()
+
+    try:
+        launch_mirror(git_dir, repo, updates)
+    except Exception as exc:  # noqa: BLE001 - never fail the push
+        sys.stderr.write("harbor: mirror launch failed: %s\n" % exc)
+    return 0
+
+
+def cli(argv) -> int:
+    """post-receive --mirror|--resync <git_dir> <repo> [<target>] (detached run or by hand)."""
+    if len(argv) not in (4, 5) or argv[1] not in ("--mirror", "--resync"):
+        sys.stderr.write("usage: post-receive --mirror|--resync <git_dir> <repo> [<target>]\n")
+        return 2
+    git_dir = os.path.realpath(argv[2])
+    if hc.repo_of_git_dir(git_dir) != argv[3]:
+        sys.stderr.write("harbor: %s is not the bare repo of %s\n" % (git_dir, argv[3]))
+        return 2
+    only = argv[4] if len(argv) == 5 else None
+    return mirror(git_dir, argv[3], only, resync=argv[1] == "--resync")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] in ("--mirror", "--resync"):
+        sys.exit(cli(sys.argv))
+    sys.exit(main())

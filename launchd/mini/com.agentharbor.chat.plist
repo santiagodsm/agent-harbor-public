@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Agent Harbor chat lane on the Mac mini (task 0130, 2026-11-15; the design notes).
+  A second worker process of Shelly, agent id mini-chat (proven by its own token, Keychain item
+  agent-harbor-chat-token, fallback COORDINATOR_API_TOKEN_MINI_CHAT in ~/agent-harbor/config/secrets.env,
+  both written by scripts/install-mini.sh). It leases ONLY the turns the owner is waiting for (task lane
+  'chat'), through a long-poll the coordinator wakes as soon as one is committed, and runs at most one
+  Claude at a time, after a memory check (pressure normal, 4 GiB available). The batch worker
+  (com.agentharbor.worker, mini-worker) takes chat turns by itself when this lane has not heartbeated
+  for 60 s, holds back, or the chat_lane switch is false. Sessions, workspaces
+  (~/agent-workspaces/conversations), tools and persona are Shelly's; its own journal is
+  ~/agent-system/journal-chat.sqlite. No coding (dev/review), no local models, no file_enrich here.
+  Same Python (the Full Disk Access venv) and pinned Claude Code as the worker, so no new TCC grant.
+  Common to every Agent Harbor job on the mini: a LaunchAgent of miniowner in gui/501, DISABLE_AUTOUPDATER=1,
+  TMPDIR and UV_CACHE_DIR on the internal disk, no UserName, no NumberOfProcesses. Installed and
+  (re)loaded only by scripts/install-mini.sh (agent `chat`); selfheal entry harbor_chat via
+  ops/selfheal/apply-chat-service.sh.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentharbor.chat</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/miniowner/agent-harbor/venv/bin/python</string>
+    <string>-m</string>
+    <string>agent_harbor.cli</string>
+    <string>worker</string>
+    <string>--lane</string>
+    <string>chat</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/miniowner/.local/bin:/Users/miniowner/agent-harbor/venv/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/miniowner</string>
+    <key>DISABLE_AUTOUPDATER</key>
+    <string>1</string>
+    <key>TMPDIR</key>
+    <string>/Users/miniowner/agent-harbor/tmp/</string>
+    <key>UV_CACHE_DIR</key>
+    <string>/Users/miniowner/agent-harbor/.cache/uv</string>
+    <key>UV_PYTHON_DOWNLOADS</key>
+    <string>never</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>HARBOR_COORDINATOR_URL</key>
+    <string>http://127.0.0.1:8740</string>
+    <key>HARBOR_CLAUDE_BIN</key>
+    <string>/Users/miniowner/.local/bin/claude</string>
+    <key>HARBOR_AGENT_NAME</key>
+    <string>shelly</string>
+    <key>HARBOR_MACHINE</key>
+    <string>mini</string>
+    <key>HARBOR_WORKER_LANE</key>
+    <string>chat</string>
+    <key>HARBOR_PROJECTS_ROOTS</key>
+    <string>/Volumes/HomeData/Projects:/Users/miniowner/Documents/Projects</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/Users/miniowner/agent-workspaces</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/chat.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/chat.log</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>8192</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>16384</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+</dict>
+</plist>

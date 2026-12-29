@@ -1,0 +1,230 @@
+{
+  "name": "engine",
+  "description": "The personal agent engine: matters, watchers, jobs and reminders; with awareness (task 0077), memory, instructions, settings, trackers, list routing and the data map. Every call goes to the coordinator, which checks limits, scope and policy and records it with its origin; the model never writes engine tables (the design notes).",
+  "version": "1.1.0",
+  "type": "mcp",
+  "enabled": true,
+  "agents": [
+    "shelly",
+    "family:*"
+  ],
+  "scopes": [
+    "personal",
+    "personal:*",
+    "family:*"
+  ],
+  "mcp": {
+    "command": "${HARBOR_PYTHON}",
+    "args": [
+      "-I",
+      "${HARBOR_ENTRY_DIR}/server.py"
+    ]
+  },
+  "ops": {
+    "_comment": "Per-operation enablement (task 0077): fnmatch patterns on op names -> agent and scope patterns, checked by the coordinator (engine/ops.op_enabled) on every call. Ops matched by no pattern follow the tool's own agents/scopes.",
+    "memory_*": {
+      "agents": [
+        "shelly",
+        "inky",
+        "family:*"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*",
+        "family:*"
+      ]
+    },
+    "instruction_*": {
+      "agents": [
+        "shelly",
+        "inky",
+        "family:*"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*",
+        "family:*"
+      ]
+    },
+    "setting_*": {
+      "agents": [
+        "shelly",
+        "inky",
+        "family:*"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*",
+        "family:*"
+      ]
+    },
+    "tracker_*": {
+      "agents": [
+        "shelly",
+        "inky",
+        "family:*"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*",
+        "family:*"
+      ]
+    },
+    "reminder_add": {
+      "agents": [
+        "shelly",
+        "inky",
+        "family:*"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*",
+        "family:*"
+      ]
+    },
+    "data_map_*": {
+      "agents": [
+        "shelly",
+        "inky",
+        "family:*"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*",
+        "family:*"
+      ]
+    },
+    "_comment_0099": "Task 0099 (N0): the 2026-10-29 night's ops. Shelly in her personal scopes gets all of them; Inky only failure_* and weather_* (handoff item 7). The engine tool itself lists only shelly and family:* today, so Inky's entries take effect when the tool is enabled for Inky.",
+    "failure_*": {
+      "agents": [
+        "shelly",
+        "inky"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "job_repair_*": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "mail_*": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "texts_*": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "text_*": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "school_*": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "trip_*": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "fare_watch_*": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "subscription_*": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "action_*": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "weather_*": {
+      "agents": [
+        "shelly",
+        "inky"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "incident_*": {
+      "agents": [
+        "shelly",
+        "inky"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "_comment_0142": "Task 0142: dev_request (Shelly starts a reviewed code change herself); never family.",
+    "dev_request": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    },
+    "_comment_0143": "Task 0143: outbound_list (read the exact text of proposed/failed texts and emails).",
+    "outbound_*": {
+      "agents": [
+        "shelly"
+      ],
+      "scopes": [
+        "personal",
+        "personal:*"
+      ]
+    }
+  }
+}

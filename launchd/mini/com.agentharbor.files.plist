@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  harbor-files (the design notes, W5 2026-10-27): the caller-neutral file pipeline service.
+  Owns files.sqlite (internal disk, <app>/data/files.sqlite) and is the only Agent Harbor process
+  that writes the library on HomeData (/Volumes/HomeData/agent-harbor/...), always behind the volume
+  UUID guard and homedata_io timeouts, fail closed. Localhost API on 127.0.0.1:8745 only
+  (GET /v1/health for selfheal). It never invokes Claude Code or any model.
+
+  NIGHT 1: this file is merged but NOT installed or loaded. W11 (night 2) adds the `files` label
+  to scripts/install-mini.sh, `harbor_files` to ops/harbor-maintenance and the selfheal entry
+  (check_ = curl -sf -m 10 127.0.0.1:8745/v1/health, MEM_CAP 1000), after this service has been
+  installed and health-checked (NIGHT_PLAN section 1, deploy step 3 exception for new services).
+
+  Same runtime as every Agent Harbor job on the mini: LaunchAgent of miniowner in gui/501, the
+  venv python (Full Disk Access via the uv CPython it resolves to), DISABLE_AUTOUPDATER=1, TMPDIR and
+  UV_CACHE_DIR on the internal disk. ProcessType Background (FP 3.5). No NumberOfProcesses (it is
+  RLIMIT_NPROC over all of the user's processes; the design notes).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentharbor.files</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/miniowner/agent-harbor/venv/bin/python</string>
+    <string>-m</string>
+    <string>agent_harbor.files</string>
+    <string>serve</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/miniowner/.local/bin:/Users/miniowner/agent-harbor/venv/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/miniowner</string>
+    <key>DISABLE_AUTOUPDATER</key>
+    <string>1</string>
+    <key>TMPDIR</key>
+    <string>/Users/miniowner/agent-harbor/tmp/</string>
+    <key>UV_CACHE_DIR</key>
+    <string>/Users/miniowner/agent-harbor/.cache/uv</string>
+    <key>UV_PYTHON_DOWNLOADS</key>
+    <string>never</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>HARBOR_HOME</key>
+    <string>/Users/miniowner/agent-harbor</string>
+    <key>HARBOR_FILES_PORT</key>
+    <string>8745</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/Users/miniowner/agent-harbor</string>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>StandardOutPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/files.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/files.err.log</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>1024</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>2048</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+</dict>
+</plist>

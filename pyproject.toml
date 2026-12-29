@@ -1,0 +1,84 @@
+[project]
+name = "agent-harbor"
+version = "0.1.0"
+description = "Personal multi-agent system: Telegram -> Mac mini coordinator -> mini + MacBook workers"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.160",
+    "httpx>=0.28",
+    "pydantic>=2.12",
+    "python-telegram-bot>=22.5,<23",
+    "uvicorn>=0.50",
+]
+
+# Optional extra for the transcribe-svc venv only (W12): `uv export --extra transcribe`. The
+# coordinator/worker venv is built without extras, so mlx-whisper (and its torch/numba deps)
+# never land there. the design notes.
+[project.optional-dependencies]
+transcribe = [
+    "mlx-whisper>=0.4.2; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
+# Optional extra for the MINI's main venv only (task 0107 B1, the design notes):
+# scripts/install-mini.sh exports with `--extra browser` and installs Chromium under
+# ~/agent-harbor/browsers (PLAYWRIGHT_BROWSERS_PATH). Inky's venv (MacBook, `uv export` without
+# extras) never gets it: the browser tool is mini only (manifest "machines": ["mini"]).
+browser = [
+    "playwright>=1.55,<2; sys_platform == 'darwin'",
+]
+# Optional extra for the MINI's main venv only (task 0135 WP6, the design notes):
+# the chat lane's direct Claude API fast path. scripts/install-mini.sh adds `--extra chat` when this
+# key exists (task 0130). Imported lazily: everything else (and the test suite) runs without it.
+chat = [
+    "anthropic>=2.8,<3",
+]
+
+[project.scripts]
+agent-harbor = "agent_harbor.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=9",
+    "pytest-asyncio>=1.4.1",
+    "ruff>=0.14",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/agent_harbor"]
+
+# The shared tools/skills catalog ships inside the installed app (worker/catalog.py default_root);
+# the design notes.
+[tool.hatch.build.targets.wheel.force-include]
+"tools" = "agent_harbor/catalog_data/tools"
+"skills" = "agent_harbor/catalog_data/skills"
+# task 0033: the risky-actions rules template (worker/ask_park.rules_path; HARBOR_RISKY_RULES overrides)
+"config/risky-actions.json" = "agent_harbor/catalog_data/config/risky-actions.json"
+# task 0054: the school job template (engine/web_admin.py; no URL until the owner gives it)
+"config/school-job.json" = "agent_harbor/catalog_data/config/school-job.json"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not live'"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = ["live: touches real machine state or network; run explicitly with -m live"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+per-file-target-version = { "src/agent_harbor/**/*.py" = "py312", "scripts/configure.py" = "py312", "tests/test_phase1_*.py" = "py312", "tests/phase1_helpers.py" = "py312" }
+extend-include = ["gateway/harbor-shell", "gateway/harbor-backup-serve", "gateway/hooks/update", "gateway/harbor-merge", "gateway/hooks/post-receive", "backup/harbor-backup", "backup/harbor-backup-pull", "backup/harbor-restore", "ops/harbor-watchdog", "ops/harbor-say"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["UP006", "UP007", "UP035", "UP045", "UP031"]  # 3.9-compatible stdlib scripts; %-format is fine
+
+[tool.ruff.lint.per-file-ignores]
+"src/agent_harbor/db/repository.py" = ["E501"]  # long SQL string literals
+"src/agent_harbor/db/memory.py" = ["E501"]  # long SQL string literals
+"src/agent_harbor/coordinator/channel.py" = ["E501"]  # long SQL string literals
+"src/agent_harbor/usage/page.py" = ["E501"]  # task 0136: the inline HTML template and its SQL

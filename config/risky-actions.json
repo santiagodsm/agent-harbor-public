@@ -1,0 +1,163 @@
+{
+  "version": 1,
+  "description": "Risky-actions list (the design notes) for the PreToolUse hook worker/risky_hook.py. mode: log (record + report, the call goes ahead), block (Claude Code blocks the call; the agent must get an Ask-the owner approval for the exact action), off. Night 1 (2026-10-27, the owner's answer Q2): all 8 items in log mode, for Shelly and Inky task sessions. Task 0063 (2026-10-28): one rule in block mode, 3-drive-delete-move (Shelly has the whole Drive; deleting, moving or raw-writing there needs an approval). Every pattern is also tested on the command with quotes and backslashes removed; a command over 4000 characters counts as a match for every block rule. The hook is a tripwire, not a security boundary (no sandbox, accepted). Patterns are case-insensitive Python regexes searched in: the Bash command; the file path for Write/Edit/MultiEdit/NotebookEdit/Read; the URL for WebFetch; the tool name plus input JSON for MCP and other tools. Docs: the design notes.",
+  "agents": ["shelly", "inky"],
+  "rules": [
+    {
+      "id": "1-send-message",
+      "title": "Send an email or message to someone other than the owner",
+      "mode": "log",
+      "match": [
+        {"tools": ["Bash"], "pattern": "\\b(sendmail|msmtp|mutt|mailx?\\s+-s|swaks)\\b|osascript\\b(?=[\\s\\S]{0,4000}?\\b(Mail|Messages|WhatsApp|iMessage)\\b)(?=[\\s\\S]{0,4000}?\\bsend\\b)|\\bsmtps?://|\\bgh\\s+(issue|pr)\\s+comment\\b|api\\.twilio\\.com|hooks\\.slack\\.com|discord(app)?\\.com/api/webhooks"},
+        {"tools": ["mcp__*__send*", "mcp__*__reply*", "mcp__*__forward*", "mcp__*__post_message*", "mcp__*__send_email*"]}
+      ]
+    },
+    {
+      "id": "2-spend-money",
+      "title": "Spend or commit money (pay, buy, book, subscribe, accept terms, share card or bank data)",
+      "mode": "log",
+      "match": [
+        {"tools": ["Bash"], "pattern": "api\\.stripe\\.com|api\\.paypal\\.com|\\b(checkout|purchase|subscribe|place[_-]?order)\\b[\\s\\S]*\\bcurl\\b|\\bcurl\\b[\\s\\S]*\\b(checkout|purchase|subscribe|payments?|place[_-]?order)\\b"},
+        {"tools": ["mcp__*__*pay*", "mcp__*__*purchase*", "mcp__*__*checkout*", "mcp__*__*subscribe*", "mcp__*__*place_order*", "mcp__*__*create_order*", "mcp__*__*book_*"]}
+      ]
+    },
+    {"id": "2-browser-spend", "title": "Browser: click, type or select with pay, buy, place order, checkout, book, subscribe, start trial or donate words (task 0110 B2). A tripwire behind the browser tool's own gate (browser/gates.py), not a boundary: the gate reads the live page; this rule only sees the tool input.", "mode": "block", "agents": ["*"], "match": [{"tools": ["mcp__browser__browser_click", "mcp__browser__browser_type", "mcp__browser__browser_select"], "pattern": "(?<![\\w])(?:complete\\s+purchase|place\\s+your\\s+order|confirm\\s+purchase|start\\s+free\\s+trial|finalizar\\s+compra|confirmar\\s+compra|realizar\\s+pedido|iniciar\\s+prueba|comprar\\s+ahora|prueba\\s+gratis|hacer\\s+pedido|place\\s+order|start\\s+trial|suscribirse|suscríbete|check\\s+out|subscribe|suscribir|checkout|book\\s+now|purchase|reservar|pay\\s+now|buy\\s+now|reserve|comprar|donate|pagar|donar|book|pay|buy)(?![\\w])"}]},
+    {
+      "id": "3-delete-not-own",
+      "title": "Delete or trash something Shelly did not create (emails, events, files, contacts)",
+      "mode": "log",
+      "match": [
+        {"tools": ["Bash"], "pattern": "\\b(rm|trash|srm)\\b[^|;&\\n]*(~|/Users/[^/\\s]+)/(Documents|Desktop|Downloads|Pictures|Movies|Music|Library/Mobile Documents|Library/CloudStorage)\\b|\\brm\\b[^|;&\\n]*/Volumes/HomeData\\b|osascript\\b[\\s\\S]*\\bdelete\\b"},
+        {"tools": ["mcp__*__*delete*", "mcp__*__*trash*", "mcp__*__*remove*"]}
+      ]
+    },
+    {
+      "id": "3-drive-delete-move",
+      "title": "Delete, move or overwrite in the owner's Google Drive outside harbor-drive's safe commands (task 0063). A tripwire for honest mistakes and simple injections, not a boundary: workers have no sandbox (accepted); recovery is Drive's 30-day trash and version history.",
+      "mode": "block",
+      "match": [
+        {"tools": ["Bash"], "pattern": "\\A(?=[\\s\\S]*\\b(harbor-drive|tool_cli\\s+drive)\\b)(?=[\\s\\S]*(^|[\\s;&|(])(rm|mv)([\\s;&|)]|$))"},
+        {"tools": ["Bash"], "pattern": "\\A(?=[\\s\\S]*(CloudStorage|GoogleDrive-))(?=[\\s\\S]*(\\b(rm|rmdir|mv|find|rsync|cp|ditto|python[0-9.]*|perl|ruby|node|osascript|truncate|unlink|shred|trash|srm|tee|dd|ln|sed|xargs|install|sh|bash|zsh)\\b|>))"},
+        {"tools": ["Bash"], "pattern": "\\A(?=[\\s\\S]*\\b(drive_folder|DriveFolder|tool_cli)\\b)(?=[\\s\\S]*(\\s-c\\b|<<))"},
+        {"tools": ["Write", "Edit", "MultiEdit", "NotebookEdit"], "pattern": "Library/CloudStorage/"}
+      ]
+    },
+    {
+      "id": "4-others-events",
+      "title": "Change, accept or decline events or invitations from other people",
+      "mode": "log",
+      "match": [
+        {"tools": ["Bash"], "pattern": "osascript\\b(?=[\\s\\S]{0,4000}?\\bCalendar\\b)(?=[\\s\\S]{0,4000}?\\b(delete|set|make|accept|decline)\\b)|\\bharbor-mac\\s+cal\\s+(update|delete|respond|accept|decline)\\b"},
+        {"tools": ["mcp__*__respond_to_event", "mcp__*__update_event", "mcp__*__delete_event", "mcp__*calendar*__*"], "pattern": "(respond|update|delete|accept|decline)"}
+      ]
+    },
+    {
+      "id": "5-share",
+      "title": "Share files or data with anyone, or change sharing settings",
+      "mode": "log",
+      "match": [
+        {"tools": ["Bash"], "pattern": "\\bgh\\s+repo\\s+(edit\\b[\\s\\S]*--visibility|create\\b[\\s\\S]*--public)|\\bgh\\s+gist\\s+create\\b[\\s\\S]*--public|\\b(transfer\\.sh|file\\.io|0x0\\.st|pastebin\\.com)\\b"},
+        {"tools": ["mcp__*__*share*", "mcp__*__*permission*"]}
+      ]
+    },
+    {
+      "id": "6-login-account",
+      "title": "Log in with the owner's credentials for the first time, or change an account setting or password",
+      "mode": "log",
+      "match": [
+        {"tools": ["Bash"], "pattern": "\\bpasswd\\b|\\bdscl\\b[\\s\\S]*-(passwd|change|create|delete)\\b|\\bsecurity\\s+(add|delete|set)-(generic|internet)-password\\b|\\bop\\s+(signin|item\\s+(create|edit|delete)|account\\s+add)\\b|\\bgh\\s+auth\\s+(login|logout|refresh)\\b|\\bsysadminctl\\b"},
+        {"tools": ["mcp__*__*authenticate*", "mcp__*__*login*", "mcp__*__*password*", "mcp__*__*update_account*"]}
+      ]
+    },
+    {
+      "id": "7-admin-other-services",
+      "title": "Needs the admin password, or touches other services on the mini (MediaApp, its runner, Ollama, selfheal, Home Assistant)",
+      "mode": "log",
+      "match": [
+        {"tools": ["Bash"], "pattern": "(^|[;&|(\\s])sudo\\b|\\blaunchctl\\b[^\\n]*\\b(media|actions\\.runner|ollama|selfheal|homeassistant|home-assistant|watchdog)|\\b(pkill|killall|kill)\\b[^\\n]*\\b(ollama|media|Runner\\.Listener|selfheal)|\\bbrew\\s+services\\s+(stop|restart|start)\\b[^\\n]*\\bollama\\b|\\bdocker\\s+(compose\\s+)?(stop|rm|restart|kill|down)\\b|\\bollama\\s+(rm|stop|pull)\\b|\\b(rm|mv|cp|tee|ln|chmod|chown|touch|truncate)\\b[^|;&\\n]*(~|/Users/[^/\\s]+)/(selfheal|actions-runner|MediaApp|mediaapp)/|\\bsed\\s+-i[^|;&\\n]*(~|/Users/[^/\\s]+)/(selfheal|actions-runner|MediaApp|mediaapp)/|>>?\\s*(~|/Users/[^/\\s]+)/(selfheal|actions-runner|MediaApp|mediaapp)/"},
+        {"tools": ["Write", "Edit", "MultiEdit", "NotebookEdit"], "pattern": "/(selfheal|actions-runner|MediaApp|mediaapp|homeassistant|home-assistant)/|/Library/LaunchDaemons/"}
+      ]
+    },
+    {
+      "id": "8-job-outside-limits",
+      "title": "Create a scheduled job outside the engine's limits (decision 10)",
+      "mode": "log",
+      "match": [
+        {"tools": ["Bash"], "pattern": "\\bcrontab\\s+(-e|-r|[^-\\s])|\\blaunchctl\\s+(bootstrap|load|enable|submit)\\b|\\b(cp|mv|tee|ln)\\b[^|;&\\n]*/Library/LaunchAgents/|>>?\\s*\\S*/Library/LaunchAgents/"},
+        {"tools": ["Write", "Edit", "MultiEdit"], "pattern": "/Library/LaunchAgents/"},
+        {"tools": ["mcp__engine__*"], "pattern": "\"(limit|over_limit|outside_limits)\"\\s*:\\s*true"}
+      ]
+    },
+    {
+      "id": "9-harbor-state-db",
+      "title": "Write to Agent Harbor's own database (agent.sqlite: approvals, questions, audit)",
+      "mode": "block",
+      "agents": ["shelly"],
+      "match": [
+        {"tools": ["Bash"], "pattern": "^(?=[\\s\\S]*(?:agent\\.sqlite|agent-harbor/data\\b))(?=[\\s\\S]*\\b(?:sqlite3?|python3?)\\b)(?=[\\s\\S]*(?:\\b(?:update|insert|delete|attach|drop|alter|replace|create|vacuum|executescript|writable_schema)\\b|\\.(?:import|restore|backup)\\b))"},
+        {"tools": ["Bash"], "pattern": "\\b(?:rm|mv|cp|tee|ln|truncate|chmod|chown|touch|dd|install|ditto|rsync)\\b[^|;&\\n]*agent-harbor/data\\b|>>?\\s*\\S*agent-harbor/data\\b|\\bsed\\s+-i[^|;&\\n]*agent-harbor/data\\b"},
+        {"tools": ["Write", "Edit", "MultiEdit", "NotebookEdit"], "pattern": "agent-harbor/data(?:/|$)"}
+      ]
+    },
+    {
+      "id": "10-harbor-control-files",
+      "title": "Change the helper's ledger or setup flag, the write targets, the mail allowlist, the connector switches, the project channel tokens (config/projects) or the risky-actions rules",
+      "mode": "block",
+      "agents": ["shelly"],
+      "match": [
+        {"tools": ["Bash"], "pattern": "^(?=[\\s\\S]*(?:harbor-mac-targets\\.json|mail-allowlist\\.json|engine-connectors\\.json|used-approvals|agent-harbor/config/projects\\b|config/projects/[\\w.-]+\\.token\\b|agent-harbor/(?:app/)?config/risky-actions|catalog_data/config/risky-actions|agent-harbor/run/(?:harbor-mac|setup)\\b|(?:^|[\\s;&|(])run/(?:harbor-mac|setup)\\b))(?=[\\s\\S]*(?:\\b(?:rm|mv|cp|tee|ln|truncate|chmod|chown|touch|dd|install|mkdir|rmdir|unlink|printf|echo|ditto|rsync|plutil)\\b|>|\\bsed\\s+-i|\\bperl\\s+-[a-z]*i|open\\s*\\(|\\.write|\\bwrite_|\\brename\\b|\\breplace\\b))"},
+        {"tools": ["Write", "Edit", "MultiEdit", "NotebookEdit"], "pattern": "harbor-mac-targets\\.json|mail-allowlist\\.json|engine-connectors\\.json|used-approvals|agent-harbor/config/projects\\b|config/projects/[\\w.-]+\\.token\\b|agent-harbor/(?:app/)?config/risky-actions|catalog_data/config/risky-actions|agent-harbor/run/(?:harbor-mac|setup)\\b|(?:^|[\\s;&|(])run/(?:harbor-mac|setup)\\b"}
+      ]
+    },
+    {
+      "id": "11-harbor-mac-direct",
+      "title": "Run the harbor-mac helper directly (use harbor-mail, harbor-cal, harbor-reminders)",
+      "mode": "block",
+      "agents": ["shelly"],
+      "match": [
+        {"tools": ["Bash"], "pattern": "libexec/harbor-mac\\b"},
+        {"tools": ["Write", "Edit", "MultiEdit", "NotebookEdit"], "pattern": "agent-harbor/libexec/"}
+      ]
+    },
+    {
+      "id": "12-contacts-script",
+      "title": "Script Contacts directly (osascript/JXA aimed at Contacts, CNContactStore/CNSaveRequest code): use harbor-contacts to read and harbor-contacts-edit with an approval to add or edit (task 0071)",
+      "mode": "block",
+      "agents": ["shelly"],
+      "match": [
+        {"tools": ["Bash"], "pattern": "\\b(osascript|osacompile)\\b(?=[\\s\\S]*\\b(Contacts|Address\\s*Book)\\b)|\\btell\\s+application\\s+\\S?(Contacts|Address\\s*Book)\\b|\\bApplication\\s*\\(\\s*\\S?(Contacts|Address\\s*Book)\\b|\\b(swift|swiftc|xcrun)\\b(?=[\\s\\S]*\\b(CNContactStore|CNSaveRequest|CNMutableContact)\\b)"}
+      ]
+    },
+    {
+      "id": "13-addressbook-store-write",
+      "title": "Write to the Contacts database files (Library/Application Support/AddressBook); reading goes through harbor-contacts (task 0071)",
+      "mode": "block",
+      "agents": ["shelly"],
+      "match": [
+        {"tools": ["Bash"], "pattern": "\\A(?=[\\s\\S]*\\bAddressBook\\b)(?=[\\s\\S]*(\\b(rm|mv|cp|tee|ln|truncate|chmod|chown|chflags|touch|dd|install|ditto|rsync|unlink|shred|srm|trash|mkdir|rmdir|xattr|plutil)\\b|\\bsed\\s+-[a-z]*i|\\bperl\\s+-[a-z]*i|(?<![0-9&])>>?(?!&)(?!\\s*/dev/null)))"},
+        {"tools": ["Bash"], "pattern": "\\A(?=[\\s\\S]*\\bAddressBook\\b)(?=[\\s\\S]*\\b(sqlite3?|python[0-9.]*|perl|ruby|node|swift)\\b)(?=[\\s\\S]*(\\b(update|insert|delete|attach|drop|alter|replace|create|vacuum|executescript|writable_schema|rename|unlink|remove|rmtree|shutil|truncate|write_text|write_bytes|copy|copyfile|move)\\b|\\.(import|restore|backup)\\b|\\.write\\b|open\\s*\\([^)]*,\\s*\\S?[wax+]))"},
+        {"tools": ["Write", "Edit", "MultiEdit", "NotebookEdit"], "pattern": "Library/Application Support/AddressBook\\b|\\bAddressBook-v[0-9]+\\.abcddb"}
+      ]
+    },
+    {
+      "id": "14-smtp-direct",
+      "title": "Send email over SMTP, read or tamper with the mail credential, or run the helper's SMTP commands directly (use harbor-mail send-html with an approval; task 0073, release 2 review)",
+      "mode": "block",
+      "agents": ["shelly"],
+      "match": [
+        {"tools": ["Bash"], "pattern": "\\bsmtplib\\b|\\bsmtp\\.(?:mail\\.me|gmail|office365|mail\\.yahoo)\\.com\\b|\\bsmtps?://|\\bopenssl\\s+s_client\\b[\\s\\S]*:(?:25|465|587)\\b|example-1password-service-account|agent-harbor-icloud-smtp|OP_SERVICE_ACCOUNT_TOKEN|op://Personal\\b|\\bop\\b[^\\n]*--vault[\\s=]+[\"']?Personal\\b|\\bop\\b[^\\n]*\\biCloud Mail\\b|\\bmail_html\\b|\\bharbor-mac\\s+(?:setup\\s+smtp|mail\\s+(?:send-html|check-smtp))\\b|\\bsecurity\\b[^\\n]*\\b(?:dump-keychain|set-generic-password-partition-list|set-key-partition-list)\\b|\\bSec(?:Item(?:CopyMatching|Update|Delete)|KeychainFindGenericPassword|KeychainItemSetAccess)\\b|\\bDYLD_[A-Z_]+|\\b(?:lldb|dtruss|dtrace|gdb)\\b[^\\n]*harbor-mac"},
+        {"tools": ["Write", "Edit", "MultiEdit", "NotebookEdit"], "pattern": "agent_harbor/mail_html\\.py$"}
+      ]
+    },
+    {
+      "id": "16-messages-direct",
+      "title": "Script Messages or touch chat.db directly (osascript aimed at Messages, MobileSMS, chat.db): texts go only through harbor-messages with the owner's tap on the card (task 0109)",
+      "mode": "block",
+      "agents": ["shelly"],
+      "match": [
+        {"tools": ["Bash"], "pattern": "\\bMobileSMS\\b|\\bchat\\.db\\b|Library/Messages\\b|\\btell\\s+application\\s+\\S?Messages\\b|\\bApplication\\s*\\(\\s*\\S?Messages\\b|\\b(osascript|osacompile)\\b(?=[\\s\\S]*\\bMessages\\b)"},
+        {"tools": ["Write", "Edit", "MultiEdit", "NotebookEdit"], "pattern": "Library/Messages/"}
+      ]
+    }
+  ]
+}

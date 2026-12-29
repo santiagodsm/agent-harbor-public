@@ -1,0 +1,11 @@
+{
+  "name": "harbor-tools",
+  "description": "Build your own tools and skills, no review and no install. harbor-tools new <name> --kind cli|mcp|skill [--description D] scaffolds one in your own area (cli: bin/<name> script, any language; mcp: a stdio MCP server in Python; skill: SKILL.md) and prints the files to edit and how to test it; harbor-tools list (what you have and what loads), show <name> (details and why it does not load), enable <name>, disable <name>, remove <name> (moved to your trash folder). A tool loads in your next sessions; in the current one run it by its path. Names starting with harbor- and built-in tool names are reserved. Build anything; the only things you can't change are the approval-bound paths (sending mail, contacts edits) and their records: a tool that touches Agent Harbor's database, the helper's ledger or control files, or runs the harbor-mac helper directly is not loaded, and the risky-actions checks still apply to everything your tools run. Exit 2 = usage, 4 = refused, 6 = not found.",
+  "version": "1.0.0",
+  "type": "cli",
+  "enabled": true,
+  "agents": ["shelly", "inky"],
+  "scopes": ["*"],
+  "secrets": [],
+  "cli": {"path": "bin"}
+}

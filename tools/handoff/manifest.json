@@ -1,0 +1,11 @@
+{
+  "name": "handoff",
+  "description": "Hand this chat request to the other agent when it needs a tool that only runs on its machine, instead of telling Owner to use another chat. harbor-handoff --to shelly --goal \"<what to do>\" (Shelly, Mac mini: mail, calendar, reminders, contacts, texts, Drive, matters, jobs, browser) or --to inky (Inky, MacBook: heavy local work). The other agent answers in this same chat after your turn ends; end your turn with one short line saying so. Only in chat turns (exit 3 elsewhere). Never hand over to yourself, and do it yourself when you have the tool.",
+  "version": "1.0.0",
+  "type": "cli",
+  "enabled": true,
+  "agents": ["shelly", "inky"],
+  "scopes": ["personal", "personal:*"],
+  "secrets": [],
+  "cli": {"path": "bin"}
+}

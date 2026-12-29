@@ -1,0 +1,216 @@
+#!/usr/bin/python3 -I
+"""harbor-say: a program in a project folder talks to the owner in that project's Telegram topic
+(task 0064, the design notes). Standard library only, Python 3.9 (the mini's
+/usr/bin/python3). Installed as ~/agent-harbor/bin/harbor-say.
+
+Post (a long text goes as a document; --file sends a file):
+  harbor-say --project groceries --title "Weekly list" --text "..."
+  harbor-say --project groceries --title "Weekly list" --file outputs/latest.md
+  some-command | harbor-say --project groceries --text -
+Ask and wait for the answer (printed on stdout; the owner taps a button or replies with text):
+  harbor-say --project groceries --ask "Costco login failed. Retry tonight?" --option Retry --option Skip \
+             --timeout-min 120
+Ask without waiting, then poll:
+  id=$(harbor-say --project groceries --ask "..." --option A --option B --no-wait)
+  harbor-say --project groceries --poll "$id" [--wait-s 25]
+
+Exit codes: 0 ok (answer printed) | 1 usage or setup error | 2 refused by the coordinator |
+3 no answer (expired, dismissed or --timeout-min passed) | 4 still pending (--poll) |
+5 coordinator unreachable.
+
+The token comes from ~/agent-harbor/config/projects/<project>.token (0600; HARBOR_SAY_TOKEN_FILE
+overrides) and is never printed. The coordinator is http://127.0.0.1:8740 (HARBOR_SAY_URL overrides;
+only loopback is accepted by the coordinator).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import stat
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DEFAULT_URL = "http://127.0.0.1:8740"
+TOKEN_HEADER = "X-Harbor-Channel-Token"
+SLUG_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$")
+MAX_FILE = 5_000_000
+MAX_TEXT = 200_000
+HTTP_TIMEOUT_S = 30
+LONG_POLL_S = 25
+
+EXIT_OK, EXIT_USAGE, EXIT_REFUSED, EXIT_NO_ANSWER, EXIT_PENDING, EXIT_UNREACHABLE = 0, 1, 2, 3, 4, 5
+
+
+class Fail(Exception):
+    def __init__(self, code: int, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def read_token(project: str) -> str:
+    path = os.environ.get("HARBOR_SAY_TOKEN_FILE") or os.path.expanduser(
+        "~/agent-harbor/config/projects/%s.token" % project
+    )
+    try:
+        st = os.stat(path)
+    except OSError:
+        raise Fail(EXIT_USAGE, "no token file %s (run the admin command: channel add)" % path) from None
+    if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise Fail(EXIT_USAGE, "token file %s is readable by others; chmod 600 it" % path)
+    with open(path, encoding="utf-8") as f:
+        token = f.read().strip()
+    if not token:
+        raise Fail(EXIT_USAGE, "token file %s is empty" % path)
+    return token
+
+
+def call(
+    method: str, path: str, token: str, body: dict | None = None, timeout: float = HTTP_TIMEOUT_S
+) -> dict:
+    base = (os.environ.get("HARBOR_SAY_URL") or DEFAULT_URL).rstrip("/")
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(base + path, data=data, method=method)
+    req.add_header(TOKEN_HEADER, token)
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as e:
+        try:
+            detail = json.loads(e.read().decode("utf-8", "replace")).get("detail")
+        except Exception:  # noqa: BLE001 - any unreadable error body
+            detail = None
+        if isinstance(detail, list):  # pydantic validation errors
+            detail = "; ".join(str(d.get("msg", d)) for d in detail[:3])
+        raise Fail(EXIT_REFUSED, "refused (%s): %s" % (e.code, detail or e.reason)) from None
+    except (urllib.error.URLError, OSError) as e:
+        reason = getattr(e, "reason", e)
+        raise Fail(EXIT_UNREACHABLE, "coordinator unreachable at %s (%s)" % (base, reason)) from None
+
+
+def read_text(arg: str) -> str:
+    text = sys.stdin.read() if arg == "-" else arg
+    if len(text) > MAX_TEXT:
+        raise Fail(EXIT_USAGE, "text longer than %d characters; use --file" % MAX_TEXT)
+    return text
+
+
+def post(a, token: str) -> dict:
+    body = {"project": a.project, "title": a.title}
+    if a.file:
+        try:
+            size = os.path.getsize(a.file)
+            if size > MAX_FILE:
+                raise Fail(EXIT_USAGE, "file larger than %d bytes" % MAX_FILE)
+            with open(a.file, "rb") as f:
+                raw = f.read(MAX_FILE + 1)
+        except OSError as e:
+            raise Fail(EXIT_USAGE, "cannot read %s (%s)" % (a.file, e.strerror)) from None
+        body["filename"] = os.path.basename(a.file)
+        body["content_b64"] = base64.b64encode(raw).decode("ascii")
+        if a.text is not None:
+            body["text"] = read_text(a.text)
+    else:
+        body["text"] = read_text(a.text)
+    return call("POST", "/channel/v1/post", token, body)
+
+
+def poll(a, token: str, ask_id: int, deadline: float | None) -> int:
+    """Wait (long poll) until answered, dismissed, expired, or the deadline. Prints the answer."""
+    while True:
+        if a.poll is not None:  # one check; waits only when --wait-s is given
+            wait = max(0, min(LONG_POLL_S, a.wait_s or 0))
+        else:
+            wait = max(0, min(LONG_POLL_S, int(deadline - time.time())))
+        q = urllib.parse.urlencode({"project": a.project, "wait_s": wait})
+        try:
+            r = call("GET", "/channel/v1/ask/%d?%s" % (ask_id, q), token, timeout=wait + HTTP_TIMEOUT_S)
+        except Fail as e:
+            # while waiting, a coordinator restart is not the end: retry until the deadline
+            if e.code != EXIT_UNREACHABLE or a.poll is not None or time.time() + 10 >= deadline:
+                raise
+            time.sleep(10)
+            continue
+        status = r.get("status")
+        if status == "answered":
+            print(r.get("answer") or "")
+            return EXIT_OK
+        if status in ("expired", "cancelled"):
+            print(
+                "no answer: question %s" % ("dismissed" if status == "cancelled" else "expired"),
+                file=sys.stderr,
+            )
+            return EXIT_NO_ANSWER
+        if a.poll is not None:  # one check only
+            print("pending", file=sys.stderr)
+            return EXIT_PENDING
+        if deadline is not None and time.time() >= deadline:
+            print("no answer within %d minutes" % a.timeout_min, file=sys.stderr)
+            return EXIT_NO_ANSWER
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(prog="harbor-say", description="Post or ask in a project's Telegram topic.")
+    p.add_argument("--project", required=True, help="the channel's slug, e.g. groceries")
+    p.add_argument("--title", help="a short heading for the post")
+    p.add_argument("--text", help="the message; '-' reads stdin")
+    p.add_argument("--file", help="send this file as a document")
+    p.add_argument("--ask", help="a question for the owner")
+    p.add_argument("--option", action="append", default=[], help="a button (repeat; at most 6)")
+    p.add_argument("--no-free-text", action="store_true", help="buttons only (no typed answer)")
+    p.add_argument("--timeout-min", type=int, default=60, help="how long the question stays open (1-4320)")
+    p.add_argument("--no-wait", action="store_true", help="print the question id and exit; --poll later")
+    p.add_argument("--poll", type=int, help="check a question id once (exit 4 while pending)")
+    p.add_argument("--wait-s", type=int, help="with --poll: wait up to this many seconds (max 25)")
+    a = p.parse_args(argv)
+    try:
+        if not SLUG_RE.match(a.project):
+            raise Fail(EXIT_USAGE, "bad --project")
+        if a.poll is None and a.ask is None and a.text is None and a.file is None:
+            raise Fail(EXIT_USAGE, "give --text, --file, --ask or --poll")
+        if a.poll is not None and (a.ask or a.text is not None or a.file):
+            raise Fail(EXIT_USAGE, "--poll takes no other message")
+        if a.text == "-" and a.ask is None and a.file is None and sys.stdin.isatty():
+            raise Fail(EXIT_USAGE, "--text - reads stdin, but stdin is a terminal")
+        if not 1 <= a.timeout_min <= 4320:
+            raise Fail(EXIT_USAGE, "--timeout-min must be 1 to 4320")
+        token = read_token(a.project)
+        if a.poll is not None:
+            return poll(a, token, a.poll, None)
+        if a.text is not None or a.file:
+            r = post(a, token)
+            if not a.ask:
+                print("posted (%s %s)" % (r.get("as", "message"), r.get("post_id")))
+                return EXIT_OK
+        body = {
+            "project": a.project,
+            "question": a.ask,
+            "options": a.option,
+            "free_text": not a.no_free_text,
+            "timeout_min": a.timeout_min,
+            "title": a.title if not (a.text is not None or a.file) else None,
+        }
+        r = call("POST", "/channel/v1/ask", token, body)
+        ask_id = int(r["ask_id"])
+        if a.no_wait:
+            print(ask_id)
+            return EXIT_OK
+        return poll(a, token, ask_id, time.time() + a.timeout_min * 60)
+    except Fail as e:
+        print("harbor-say: %s" % e.message, file=sys.stderr)
+        return e.code
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

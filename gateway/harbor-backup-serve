@@ -1,0 +1,97 @@
+#!/usr/bin/python3
+"""SSH forced command serving encrypted backups read-only to the MacBook pull.
+
+Since 2026-10-26 (WP1) it runs as miniowner, from miniowner's authorized_keys:
+  command="/Users/miniowner/agent-harbor/bin/harbor-backup-serve",restrict ssh-ed25519 ...
+and serves the internal-disk outbox (~/agent-harbor/backups/outbox), never /Volumes/HomeData:
+an sshd child touching the external drive could hit an unanswerable privacy (TCC) prompt.
+
+SSH_ORIGINAL_COMMAND:
+    list          -> one line per file: "<name>\t<size>\t<sha256>" for agent-harbor-* backups
+                     (.tgz.enc, legacy .dmg) and their .sha256 sidecars
+    get <name>    -> streams the file to stdout
+Anything else is denied (exit 1). Files are served only from HARBOR_BACKUP_STAGING.
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import shlex
+import stat
+import sys
+
+DEFAULT_STAGING = "/Users/miniowner/agent-harbor/backups/outbox"
+NAME_RE = re.compile(r"^agent-harbor-[0-9]{8}-[0-9]{4}\.(tgz\.enc|dmg|sha256)$")
+
+
+def deny(msg: str) -> None:
+    sys.stderr.write("harbor-backup-serve: denied: %s\n" % msg)
+    sys.exit(1)
+
+
+def open_regular(path: str):
+    """Open a regular file read-only, never following a symlink (lstat + O_NOFOLLOW + fstat).
+    Returns (file object, size) or None."""
+    try:
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return None
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        return None
+    return os.fdopen(fd, "rb"), st.st_size
+
+
+def sha256_of(fh) -> str:
+    h = hashlib.sha256()
+    for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+def main() -> int:
+    staging = os.environ.get("HARBOR_BACKUP_STAGING") or DEFAULT_STAGING
+    try:
+        if not stat.S_ISDIR(os.lstat(staging).st_mode):
+            deny("staging directory unavailable")
+    except OSError:
+        deny("staging directory unavailable")
+    command = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        deny("unparsable command")
+    if parts == ["list"]:
+        for name in sorted(os.listdir(staging)):
+            if NAME_RE.match(name):
+                opened = open_regular(os.path.join(staging, name))
+                if opened is not None:
+                    fh, size = opened
+                    with fh:
+                        sys.stdout.write("%s\t%d\t%s\n" % (name, size, sha256_of(fh)))
+        sys.stdout.flush()
+        return 0
+    if len(parts) == 2 and parts[0] == "get":
+        name = parts[1]
+        if not NAME_RE.match(name):
+            deny("invalid backup name")
+        opened = open_regular(os.path.join(staging, name))
+        if opened is None:
+            deny("no such backup")
+        fh, _size = opened
+        with fh:
+            out = sys.stdout.buffer
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                out.write(chunk)
+            out.flush()
+        return 0
+    deny("command not allowed")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Agent Harbor worker on the Mac mini (agent mini-worker). The bearer token is read from the
+  login Keychain item agent-harbor-worker-token.
+  2026-10-27 (task 0024, the owner's decision): coding with cross-review. HARBOR_DEV_ENABLED
+  (Shelly writes code on mini projects) and HARBOR_REVIEW_ENABLED (Shelly reviews Inky's changes)
+  ship as "0" HERE and are set to "1" only by scripts/install-mini.sh when coding was enabled with
+  the installer flag enable-dev (two dashes) (state file ~/agent-harbor/config/coding-enabled). The installer refuses
+  that while `sudo -n -u harbor true` still works (temporary sudoers rule), and the worker
+  forces both off at start in the same case (worker/coding_gate.py). Deploy ordering: the design notes.
+  Exception (task 0034): HARBOR_ACCEPT_HARBOR_SUDO ships "0" and is
+  set to "1" only by the installer with enable-dev plus accept-harbor-sudo (two dashes each; state
+  file ~/agent-harbor/config/coding-accept-harbor-sudo); the worker then keeps coding on while the
+  rule exists, logs a warning, and /status full shows the gate open and accepted (OPERATIONS 0.7).
+  Gateway: harbor@localhost with ~/.ssh/agent-harbor-worker (HARBOR_GATEWAY_HOST). miniowner's
+  ~/.ssh/known_hosts has "localhost" (also the Tailscale IP and mac-mini.local) but NOT
+  127.0.0.1, and the worker uses BatchMode with the default known_hosts, so 127.0.0.1 fails with
+  "Host key verification failed" (checked 2026-10-27). HARBOR_LOCAL_ENABLED
+  stays off: local models load Ollama models of ~6 GB on this 16 GB machine next to MediaApp,
+  Docker and the coordinator, and nothing in coding needs them.
+  Common to every Agent Harbor job on the mini (WP1, 2026-10-26): a LaunchAgent of miniowner
+  in gui/501 (never a LaunchDaemon, never a session-less user). The Python that runs is the venv
+  in /Users/miniowner/agent-harbor/venv, whose bin/python resolves to the Full Disk Access-granted
+  ~/.local/share/uv/python/cpython-3.12.12-macos-aarch64-none/bin/python3.12 (checked by
+  scripts/install-mini.sh). DISABLE_AUTOUPDATER=1: a new Claude Code binary would have no Full
+  Disk Access. TMPDIR and UV_CACHE_DIR are on the internal disk (~/.cache is a link to HomeData).
+  No UserName: the plist lives in ~/Library/LaunchAgents and runs as its owner.
+  No NumberOfProcesses: it is RLIMIT_NPROC, counted over ALL processes of the user
+  (the design notes). Installed and (re)loaded only by scripts/install-mini.sh.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentharbor.worker</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/miniowner/agent-harbor/venv/bin/python</string>
+    <string>-m</string>
+    <string>agent_harbor.cli</string>
+    <string>worker</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/Users/miniowner/.local/bin:/Users/miniowner/agent-harbor/venv/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>HOME</key>
+    <string>/Users/miniowner</string>
+    <key>DISABLE_AUTOUPDATER</key>
+    <string>1</string>
+    <key>TMPDIR</key>
+    <string>/Users/miniowner/agent-harbor/tmp/</string>
+    <key>UV_CACHE_DIR</key>
+    <string>/Users/miniowner/agent-harbor/.cache/uv</string>
+    <key>UV_PYTHON_DOWNLOADS</key>
+    <string>never</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>HARBOR_COORDINATOR_URL</key>
+    <string>http://127.0.0.1:8740</string>
+    <key>HARBOR_CLAUDE_BIN</key>
+    <string>/Users/miniowner/.local/bin/claude</string>
+    <key>HARBOR_AGENT_NAME</key>
+    <string>shelly</string>
+    <key>HARBOR_PROJECTS_ROOTS</key>
+    <string>/Volumes/HomeData/Projects:/Users/miniowner/Documents/Projects</string>
+    <key>HARBOR_DEV_ENABLED</key>
+    <string>0</string>
+    <key>HARBOR_REVIEW_ENABLED</key>
+    <string>0</string>
+    <key>HARBOR_ACCEPT_HARBOR_SUDO</key>
+    <string>0</string>
+    <key>HARBOR_GATEWAY_HOST</key>
+    <string>harbor@localhost</string>
+  </dict>
+  <key>WorkingDirectory</key>
+  <string>/Users/miniowner/agent-workspaces</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/worker.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/miniowner/agent-harbor/logs/worker.log</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>8192</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>16384</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+</dict>
+</plist>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  harbor-mac entitlements (release 2 review, hardened runtime). Only the resources the helper uses:
+  Calendars (EventKit; also covers Reminders, which has no separate hardened-runtime key), Contacts
+  (addressbook) and Apple Events (Mail automation). Deliberately absent: get-task-allow,
+  disable-library-validation, allow-dyld-environment-variables, allow-unsigned-executable-memory
+  (each would reopen code injection into the binary that holds the grants and the SMTP credential).
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.personal-information.calendars</key>
+	<true/>
+	<key>com.apple.security.personal-information.addressbook</key>
+	<true/>
+	<key>com.apple.security.automation.apple-events</key>
+	<true/>
+</dict>
+</plist>

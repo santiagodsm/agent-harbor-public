@@ -1,0 +1,110 @@
+#!/bin/zsh
+# harbor-maintenance: tell selfheal that an Agent Harbor service is being changed, so it does not
+# "fix" it mid-deploy (task 0026, 2026-10-27; incident: selfheal re-bootstrapped jobs during an install).
+#
+#   harbor-maintenance start <service[,service...]|all-harbor> [minutes] [reason...]
+#   harbor-maintenance stop  <service[,service...]|all-harbor>
+#   harbor-maintenance status
+#
+# Services: harbor_coordinator harbor_worker harbor_tcc harbor_backup harbor_files harbor_transcribe harbor_chat
+# (selfheal's names; the last two added by W11 2026-10-27 for harbor-files and transcribe-svc);
+# all-harbor = all seven (a flag for a service selfheal does not watch yet is harmless). minutes: default 30, at most 120 (more is cut to 120). An empty name
+# ("" or "a,,b") is a usage error (exit 2).
+#
+# start never shortens a window: a service whose fresh flag already runs later keeps it ("kept").
+# Each start line says "created" (no fresh flag before), "extended" or "kept", so a caller can tell
+# which windows it opened itself (install-mini.sh stops only those).
+#
+# One flag file per service: ~/agent-harbor/run/maintenance/<service>.until, line 1 the expiry
+# (epoch seconds), line 2 an optional reason. selfheal (~/selfheal/selfheal.sh, harbor_maint)
+# treats a service with a fresh flag as OK and does nothing for it: no restart, no Claude, no
+# alert. An expired flag is ignored, so a deploy that dies half way gives the service back to
+# selfheal by itself. Scoped per service: never use ~/selfheal/PAUSE for this (that pauses
+# everything, MediaApp included). Start it BEFORE stopping or restarting anything; stop it after
+# the health checks pass. Coordinator restarts also disturb the worker: include harbor_worker.
+#
+# HARBOR_MAINT_DIR overrides the flag directory (tests). Exit 0 ok, 2 usage error, 1 write failed.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+DIR=${HARBOR_MAINT_DIR:-$HOME/agent-harbor/run/maintenance}
+ALL=(harbor_coordinator harbor_worker harbor_tcc harbor_backup harbor_files harbor_transcribe harbor_chat)  # harbor_chat: 0130
+DEFAULT_MIN=30
+MAX_MIN=120
+
+usage(){ print -u2 "usage: harbor-maintenance start <service[,...]|all-harbor> [minutes] [reason...] | stop <service[,...]|all-harbor> | status"; exit 2; }
+
+# services <arg> -> the validated service names, one per line (exit 2 on an unknown name)
+services(){
+  local a=$1 s
+  [[ $a == all-harbor ]] && { print -l -- $ALL; return 0; }
+  for s in "${(@s:,:)a}"; do
+    [[ -n $s ]] || { print -u2 "empty service name in '$a'"; exit 2; }
+    (( ${ALL[(Ie)$s]} )) || { print -u2 "unknown service '$s' (allowed: ${ALL[*]} or all-harbor)"; exit 2; }
+    print -r -- $s
+  done
+}
+
+hhmm(){ date -r $1 +%H:%M; }
+
+# read_flag <file> -> sets UNTIL (digits, at most 12 of them, or empty) and REASON. A symlink is
+# never read (selfheal ignores symlinked flags too).
+read_flag(){
+  UNTIL="" REASON=""
+  [[ -L $1 ]] && return 0
+  { IFS= read -r UNTIL || true; IFS= read -r REASON || true; } < $1 2>/dev/null || true
+  [[ $UNTIL == <-> && ${#UNTIL} -le 12 ]] || UNTIL=""
+}
+
+cmd=${1:-}; (( $# )) && shift
+case $cmd in
+  start)
+    (( $# >= 1 )) || usage
+    local_svcs=($(services "$1")); shift
+    min=$DEFAULT_MIN
+    if (( $# )) && [[ $1 == <-> ]]; then min=$1; shift; fi
+    (( min >= 1 )) || { print -u2 "minutes must be at least 1"; exit 2; }
+    if (( min > MAX_MIN )); then print "note: $min minutes is over the $MAX_MIN-minute cap; using $MAX_MIN"; min=$MAX_MIN; fi
+    reason="$*"
+    reason=${reason//[[:cntrl:]]/ }; reason=${reason[1,120]}
+    mkdir -p -m 700 -- $DIR
+    now=$(date +%s)
+    until=$(( now + min * 60 ))
+    for s in $local_svcs; do
+      # an existing fresh flag (valid, not a symlink, not past the cap) is never shortened
+      how=created
+      if [[ -e $DIR/$s.until || -L $DIR/$s.until ]]; then
+        read_flag $DIR/$s.until
+        if [[ -n $UNTIL ]] && (( UNTIL > now && UNTIL <= now + MAX_MIN * 60 + 60 )); then
+          if (( UNTIL >= until )); then
+            print "$s: kept, maintenance until $(hhmm $UNTIL) (already later)${REASON:+ ($REASON)}"; continue
+          fi
+          how=extended
+        fi
+      fi
+      tmp=$DIR/.$s.until.$$
+      print -r -- $until > $tmp && print -r -- "$reason" >> $tmp && chmod 600 $tmp && mv -f -- $tmp $DIR/$s.until \
+        || { rm -f -- $tmp; print -u2 "could not write $DIR/$s.until"; exit 1; }
+      print "$s: $how, maintenance until $(hhmm $until) (${min} min)${reason:+ ($reason)}"
+    done ;;
+  stop)
+    (( $# == 1 )) || usage
+    local_svcs=($(services "$1"))
+    for s in $local_svcs; do
+      if [[ -e $DIR/$s.until || -L $DIR/$s.until ]]; then rm -f -- $DIR/$s.until; print "$s: maintenance ended"
+      else print "$s: was not in maintenance"; fi
+    done ;;
+  status)
+    (( $# == 0 )) || usage
+    now=$(date +%s)
+    for s in $ALL; do
+      f=$DIR/$s.until
+      if [[ ! -e $f && ! -L $f ]]; then print "$s: not in maintenance"; continue; fi
+      read_flag $f
+      if [[ -L $f ]]; then print "$s: flag $f is a symlink (selfheal ignores it)"
+      elif [[ -z $UNTIL ]]; then print "$s: unreadable flag $f (selfheal ignores it)"
+      elif (( UNTIL <= now )); then print "$s: expired at $(hhmm $UNTIL) (selfheal ignores it)"
+      elif (( UNTIL > now + MAX_MIN * 60 + 60 )); then print "$s: flag more than $MAX_MIN min ahead (selfheal ignores it)"
+      else print "$s: in maintenance until $(hhmm $UNTIL), $(( (UNTIL - now + 59) / 60 )) min left${REASON:+ ($REASON)}"; fi
+    done ;;
+  *) usage ;;
+esac

@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Agent Harbor worker daemon: LaunchAgent TEMPLATE for either worker, run as the worker's own
+  user (miniowner on the mini, owner on the MacBook). Not installed by any script yet;
+  matches the live installs of 2026-10-25 (venv ~/agent-system/worker-venv, one log file).
+  Placeholders: __HOME__ (the user's home), __COORDINATOR_URL__, __AGENT_NAME__ and
+  __PINNED_CLAUDE_VERSION__ (task 0123: config.PINNED_CLAUDE_VERSION, the mini's pin).
+  Render with `agent-harbor worker-plist`. HARBOR_CLAUDE_BIN is the versioned binary, never
+  ~/.local/bin/claude (that symlink follows the person's own Claude Code auto-updates).
+    mini:    http://127.0.0.1:8740            shelly (the mini now uses launchd/mini/ instead)
+    MacBook: http://100.64.0.10:8740        inky   (Tailscale; the worker tries the LAN first)
+  DISABLE_AUTOUPDATER=1: the worker refuses any Claude Code version but the pinned one
+  (HARBOR_PINNED_CLAUDE_VERSION overrides the pin per machine).
+  Install steps (as that user): the design notes.
+  The bearer token is read from the login Keychain item agent-harbor-worker-token.
+  TAILSCALE_BE_CLI=1: under launchd the Tailscale.app binary otherwise tries to start the GUI
+  ("CLIError error 3") and the worker's Tailscale route guard fails closed. It is what
+  Tailscale's own `tailscale` wrapper sets; harmless on the mini (loopback coordinator).
+  2026-10-27 (task 0024): coding is ON. HARBOR_DEV_ENABLED=1 (Inky writes heavy-ML / MacBook
+  project code) and HARBOR_REVIEW_ENABLED=1 (Inky reviews Shelly's changes). HARBOR_GATEWAY_HOST
+  lists the Git gateway LAN first, Tailscale second (review S3, 2026-10-27): each dev/review task
+  probes harbor@mac-mini.local, then harbor@100.64.0.10, with a 5 s ssh connect
+  timeout and uses the first that answers (Inky's coordinator path has used the LAN from launchd
+  since 2026-10-27 08:07; Tailscale is often stopped). Both names are in ~/.ssh/known_hosts
+  (mac-mini.local, 100.64.0.10). The mini uses launchd/mini/ instead (harbor@localhost).
+  /opt/homebrew/bin is on PATH because uv is installed
+  there on the MacBook (the review runs `uv sync` (frozen) and the project's `uv run pytest`).
+  HARBOR_LOCAL_ENABLED stays off (local models are not part of coding; Phase 5 go-live is separate).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agentharbor.worker</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__HOME__/agent-system/worker-venv/bin/agent-harbor</string>
+    <string>worker</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__HOME__/agent-workspaces</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>__HOME__/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin</string>
+    <key>HARBOR_COORDINATOR_URL</key>
+    <string>__COORDINATOR_URL__</string>
+    <key>HARBOR_CLAUDE_BIN</key>
+    <string>__HOME__/.local/share/claude/versions/__PINNED_CLAUDE_VERSION__</string>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>TAILSCALE_BE_CLI</key>
+    <string>1</string>
+    <key>HARBOR_AGENT_NAME</key>
+    <string>__AGENT_NAME__</string>
+    <key>DISABLE_AUTOUPDATER</key>
+    <string>1</string>
+    <key>HARBOR_DEV_ENABLED</key>
+    <string>1</string>
+    <key>HARBOR_REVIEW_ENABLED</key>
+    <string>1</string>
+    <key>HARBOR_GATEWAY_HOST</key>
+    <string>harbor@mac-mini.local,harbor@100.64.0.10</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>__HOME__/agent-system/logs/worker.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/agent-system/logs/worker.log</string>
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>8192</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>16384</integer>
+    <key>Core</key>
+    <integer>0</integer>
+  </dict>
+</dict>
+</plist>

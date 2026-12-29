@@ -1,0 +1,201 @@
+#!/usr/bin/python3
+"""SSH forced command for Agent Harbor workers.
+
+authorized_keys:  command="/Users/harbor/bin/harbor-shell macbook-worker",restrict ssh-ed25519 ...
+
+Accepts exactly one of
+    git-upload-pack '<repo>'      (fetch / clone)
+    git-receive-pack '<repo>'     (push)
+for a repo whose name is lowercase ASCII and is an exact (case-sensitive) directory entry
+<HARBOR_REPOS_DIR>/<repo>.git (APFS is case-insensitive, so `SANDBOX` must not open
+sandbox.git under a different DB key), then execs git with a clean
+environment that carries the authenticated agent identity to the hooks. Everything else
+is denied, audited and exits 1. There is never an interactive shell.
+
+Coordinator merge door (WP1, 2026-10-26). The coordinator now runs as miniowner, not as
+harbor, so it reaches the merge gate over SSH to localhost with its own key:
+
+    command="/Users/harbor/bin/harbor-shell coordinator-merge",restrict,from="127.0.0.1,::1" ssh-ed25519 ...
+
+For that one agent id, SSH_ORIGINAL_COMMAND must be `harbor-merge <subcommand> <args...>` (or
+`harbor-merge <repo> <branch> <sha>` for the merge itself), with a subcommand from
+MERGE_SUBCOMMANDS. Options are allowlisted exactly per subcommand (MERGE_FLAGS): no abbreviations,
+no `--flag=value`, no `--`; `--output-file` is never allowed over the door (harbor-merge would read
+any file as harbor) and harbor-merge itself disables argparse abbreviations. harbor-merge is
+exec'd from this directory without a shell, with a clean environment WITHOUT HARBOR_VIA_SSH or
+HARBOR_AGENT: harbor-merge then acts as the local coordinator identity, re-derives author and
+reviewer from the gateway database and checks every condition itself. Each call is audited.
+Trust: whoever holds that key (any process of miniowner on the mini) can record evidence and
+approvals; see the design notes "Merge path".
+"""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import harbor_common as hc  # noqa: E402
+
+REPO_RE = hc.REPO_RE
+SERVICES = {
+    "git-upload-pack": "upload-pack",
+    "git-receive-pack": "receive-pack",
+}
+COORDINATOR_MERGE = "coordinator-merge"
+MERGE_SUBCOMMANDS = ("open-change", "record-review", "record-test", "record-approval",
+                     "record-owner-approval", "evaluate", "action-hash", "project-docs",
+                     "create-repo")
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+# Exact options each subcommand may receive over the door: name -> takes a value. Anything else
+# starting with "-" is refused. `--output-file` is deliberately absent (reads a harbor file).
+MERGE_FLAGS = {
+    "open-change": {"--task-id": True, "--author": True},
+    "record-review": {"--reviewer": True, "--findings": True},
+    "record-test": {"--agent": True, "--output-hash": True, "--passed-count": True,
+                    "--failed-count": True, "--skipped-count": True},
+    "record-approval": {"--ttl-seconds": True, "--deny": False},
+    # 2026-10-27 owner override (the owner approves without an agent review): no --reason, no
+    # --deny; harbor-merge writes the fixed reason "owner override" itself.
+    "record-owner-approval": {"--ttl-seconds": True},
+    "evaluate": {"--no-review": False},
+    "action-hash": {},
+    "project-docs": {},
+    # task 0039 folder projects: a new bare repo (harbor-merge checks the name, the caller and
+    # the seed itself); exactly these two options, each with a value.
+    "create-repo": {"--seed-branch": True, "--seed-sha": True},
+    None: {},  # harbor-merge <repo> <branch> <sha>
+}
+MAX_MERGE_COMMAND = 64 * 1024
+
+
+def parse_merge(command: str):
+    """argv for harbor-merge (without the program) or raise ValueError."""
+    if not command or len(command) > MAX_MERGE_COMMAND:
+        raise ValueError("empty or oversized coordinator-merge command")
+    try:
+        parts = shlex.split(command)
+    except ValueError as exc:
+        raise ValueError("unparsable command: %s" % exc) from exc
+    if len(parts) < 2 or parts[0] != "harbor-merge":
+        raise ValueError("coordinator-merge may only run harbor-merge")
+    args = parts[1:]
+    if args[0] in MERGE_SUBCOMMANDS:
+        sub, rest = args[0], args[1:]
+    elif len(args) == 3 and REPO_RE.match(args[0]) and SHA_RE.match(args[2]):
+        sub, rest = None, args  # harbor-merge <repo> <branch> <sha>: the merge itself
+    else:
+        raise ValueError("harbor-merge subcommand not allowed")
+    for a in args:
+        # Belt and braces: nothing that even looks like --output* (argparse prefix matching
+        # would turn `--output-f` into --output-file) and no NUL bytes, in any position.
+        if (a.startswith("--output") and a != "--output-hash") or "\0" in a:
+            raise ValueError("argument not allowed: %s" % a[:40])
+    flags = MERGE_FLAGS[sub]
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a.startswith("-"):
+            if a not in flags:  # exact match only: no abbreviation, no --x=y, no "--"
+                raise ValueError("option not allowed: %s" % a[:40])
+            if flags[a]:
+                if i + 1 >= len(rest):
+                    raise ValueError("option needs a value: %s" % a)
+                if rest[i + 1].startswith("--"):  # argparse would read it as another option
+                    raise ValueError("option value not allowed: %s" % rest[i + 1][:40])
+                i += 1  # the value; argparse sees it as the option's argument
+        i += 1
+    return args
+
+
+def exec_merge(original: str) -> int:
+    try:
+        args = parse_merge(original)
+    except ValueError as exc:
+        hc.audit("denied", "coordinator-merge: %s" % exc, agent=COORDINATOR_MERGE, via_ssh=True)
+        hc.deny(str(exc))
+    here = os.path.dirname(os.path.realpath(__file__))
+    merge = os.path.join(here, "harbor-merge")
+    hc.audit("allowed", "coordinator-merge: harbor-merge %s" % args[0], agent=COORDINATOR_MERGE,
+             via_ssh=True)
+    clean_env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": os.environ.get("HOME", "/Users/harbor"),
+        "LANG": "en_US.UTF-8",
+        "HARBOR_MERGE_CALLER": COORDINATOR_MERGE,  # informational; harbor-merge trusts nothing here
+    }
+    for k in ("HARBOR_REPOS_DIR", "HARBOR_DATA_DIR", "HARBOR_LOG_DIR", "HARBOR_CONFIG_DIR",
+              "HARBOR_NO_MIRROR", "HARBOR_REPO_READER"):
+        if os.environ.get(k):  # only ever set by tests (sshd with `restrict` passes none)
+            clean_env[k] = os.environ[k]
+    os.execve(sys.executable, [sys.executable, "-I", merge] + args, clean_env)
+    return 1  # unreachable
+
+
+def parse(command: str):
+    """Return (service, repo) or raise ValueError."""
+    if not command or not command.strip():
+        raise ValueError("no command (interactive shell is not allowed)")
+    try:
+        parts = shlex.split(command)
+    except ValueError as exc:
+        raise ValueError("unparsable command: %s" % exc) from exc
+    # Accept "git-upload-pack X" and "git upload-pack X".
+    if len(parts) == 3 and parts[0] == "git" and parts[1] in ("upload-pack", "receive-pack"):
+        parts = ["git-" + parts[1], parts[2]]
+    if len(parts) != 2 or parts[0] not in SERVICES:
+        raise ValueError("command not allowed: %s" % command)
+    repo = parts[1]
+    if repo.startswith("/"):
+        repo = repo[1:]
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not REPO_RE.match(repo) or repo in (".", ".."):
+        raise ValueError("invalid repository name")
+    return SERVICES[parts[0]], repo
+
+
+def main(argv) -> int:
+    if len(argv) != 2 or not re.match(r"^[a-z0-9-]{1,40}$", argv[1]):
+        hc.deny("harbor-shell requires exactly one agent id argument")
+    agent = argv[1]
+    original = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    if agent == COORDINATOR_MERGE:
+        return exec_merge(original)
+    if agent == "coordinator":
+        # The coordinator identity is local-only; it can never arrive over SSH.
+        hc.audit("denied", "coordinator identity over ssh", agent=agent, via_ssh=True)
+        hc.deny("coordinator identity is not valid over ssh")
+    try:
+        service, repo = parse(original)
+    except ValueError as exc:
+        hc.audit("denied", str(exc), agent=agent, via_ssh=True)
+        hc.deny(str(exc))
+    canonical = hc.canonical_repo(repo)
+    repo_path = os.path.realpath(os.path.join(hc.repos_dir(), repo + ".git"))
+    base = os.path.realpath(hc.repos_dir())
+    if (canonical != repo or not repo_path.startswith(base + os.sep)
+            or not os.path.isdir(repo_path)):
+        hc.audit("denied", "unknown repository", repo=repo, agent=agent, via_ssh=True)
+        hc.deny("unknown repository")
+    clean_env = {
+        "PATH": "/usr/bin:/bin",  # system git/ssh only; nothing user-writable
+        "HOME": os.environ.get("HOME", "/Users/harbor"),
+        "LANG": "en_US.UTF-8",
+        "HARBOR_AGENT": agent,
+        "HARBOR_VIA_SSH": "1",
+        "HARBOR_REPO": repo,
+        "HARBOR_REPOS_DIR": hc.repos_dir(),
+        "HARBOR_DATA_DIR": hc.data_dir(),
+        "HARBOR_LOG_DIR": hc.log_dir(),
+    }
+    if os.environ.get("HARBOR_NO_MIRROR"):
+        clean_env["HARBOR_NO_MIRROR"] = "1"
+    git = "/usr/bin/git"
+    os.execve(git, [git, service, repo_path], clean_env)
+    return 1  # unreachable
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

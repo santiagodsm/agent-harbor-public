@@ -1,0 +1,4 @@
+#!/bin/sh
+# Fake caffeinate: records its arguments (expects: -i -w <pid>).
+[ -n "${FAKE_CAFFEINATE_LOG:-}" ] && echo "$*" >> "$FAKE_CAFFEINATE_LOG"
+exit 0

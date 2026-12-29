@@ -1,0 +1,15 @@
+#!/bin/zsh
+# harbor-contacts (catalog entry tools/contacts; task 0066; the design notes).
+#   harbor-contacts search <text> [--limit N]   people by name / nickname / organization / email / phone digits
+#   harbor-contacts get <id> [--notes]          one person merged across accounts (notes only on request)
+#   harbor-contacts who <email-or-phone>        who owns this address or number
+# Read-only: reads the AddressBook SQLite stores in a child process with a timeout (no AppleEvents,
+# no TCC grant beyond the worker Python's Full Disk Access). JSON out; exit 3 = no store / not set up.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+py=$HOME/agent-harbor/venv/bin/python
+if [[ ! -x $py ]]; then
+  print -r -- '{"ok": false, "error": "not_installed", "message": "app venv missing"}'
+  exit 3
+fi
+exec $py -I -m agent_harbor.engine.contacts_cli "$@"

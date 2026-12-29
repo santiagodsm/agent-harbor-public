@@ -1,0 +1,105 @@
+#!/usr/bin/python3
+"""Restore (and verify) an Agent Harbor backup.
+
+  harbor-restore <backup.tgz.enc | legacy image.dmg> --passphrase-file P --out DIR
+
+.tgz.enc (since 2026-10-26): checks the .sha256 sidecar, decrypts with openssl into a private
+temp dir and extracts (regular files and directories only) into --out. Nothing is mounted.
+.dmg (older backups): attaches the image read-only and copies its contents to --out.
+Then verifies every MANIFEST.txt hash, runs PRAGMA integrity_check on each *.sqlite and prints
+per-table row counts. Prints PASS or FAIL and exits non-zero on failure. See the design notes.
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import harbor_backup_common as bc  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("image")
+    ap.add_argument("--passphrase-file", required=True)
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+
+    if not os.path.isfile(a.image):
+        bc.die("image not found: %s" % a.image)
+    legacy = a.image.endswith(".dmg")
+    if not legacy and not a.image.endswith(bc.ENC_SUFFIX):
+        bc.die("not a backup file (.tgz.enc or .dmg): %s" % a.image)
+    sidecar = os.path.join(os.path.dirname(a.image), bc.stem(os.path.basename(a.image)) + ".sha256")
+    if os.path.isfile(sidecar):
+        with open(sidecar, encoding="utf-8") as fh:
+            expected = fh.read().split()[0]
+        if bc.sha256_file(a.image) != expected:
+            bc.die("image sha256 does not match sidecar %s" % sidecar)
+        bc.log("image sha256 matches sidecar")
+    passphrase = bc.read_passphrase(a.passphrase_file)
+    if os.path.exists(a.out) and os.listdir(a.out):
+        bc.die("output directory is not empty: %s" % a.out)
+    os.makedirs(a.out, mode=0o700, exist_ok=True)
+
+    failures = []
+    if not legacy:
+        work = bc.tempdir("harbor-restore-")
+        try:
+            os.chmod(work, 0o700)
+            tgz = os.path.join(work, "backup.tgz")
+            if not bc.decrypt_file(a.image, tgz, a.passphrase_file):
+                bc.die("decryption failed (wrong passphrase or damaged file)")
+            bc.safe_extract_tgz(tgz, a.out)
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+        return report(a.out, failures)
+
+    mnt = bc.tempdir("harbor-restore-")
+    try:
+        bc.attach_image(a.image, passphrase, mnt)
+        for entry in os.listdir(mnt):
+            if entry.startswith("."):
+                continue
+            src = os.path.join(mnt, entry)
+            dst = os.path.join(a.out, entry)
+            if os.path.isdir(src):
+                shutil.copytree(src, dst)
+            else:
+                shutil.copy2(src, dst)
+    finally:
+        bc.detach_image(mnt)
+        shutil.rmtree(mnt, ignore_errors=True)
+    return report(a.out, failures)
+
+
+def report(out: str, failures: list) -> int:
+    ok, problems = bc.verify_manifest(out)
+    if ok:
+        print("manifest: all hashes verified")
+    else:
+        failures.extend(problems)
+        for p in problems:
+            print("manifest: %s" % p)
+
+    for rel, full in bc.walk_files(out):
+        if not rel.endswith(".sqlite"):
+            continue
+        integrity = bc.sqlite_integrity(full)
+        print("%s: integrity_check = %s" % (rel, integrity))
+        if integrity != "ok":
+            failures.append("integrity %s: %s" % (rel, integrity))
+        for table, count in bc.sqlite_row_counts(full):
+            print("    %-24s %s rows" % (table, count))
+
+    if failures:
+        print("RESULT: FAIL (%d problem(s))" % len(failures))
+        return 1
+    print("RESULT: PASS — restored to %s" % out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "description": "The Thursday school job (the design notes, decision 5; the design notes). A template only: NO job exists until the owner gives the school website URL and someone runs `python -m agent_harbor.engine.web_admin create-school-job --url <URL>`. url stays empty here on purpose. A site that needs a login takes the NAME of a 1Password item (--login), never a password; login sites are phase 4, so such a job is created paused.",
+  "title": "School website",
+  "schedule": "cron 0 16 * * 4",
+  "catch_up": "once",
+  "config": {
+    "source": "web",
+    "url": "",
+    "brief": "Extract what the owner must not miss: events and dates, deadlines, things to bring, forms to return, payments (amount and due date). Calendar events for dates, a reminder the evening before (18:00) for things to bring, one matter per payment or form. Never pay anything.",
+    "pdfs": true,
+    "category": "family",
+    "first_run": "extract"
+  }
+}

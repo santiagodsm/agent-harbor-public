@@ -1,0 +1,11 @@
+{
+  "name": "harbor-mac",
+  "description": "Source and build files of the harbor-mac helper (Calendar, Reminders, Mail incl. junk/delete/block rules, Contacts and Messages through one TCC-granted binary). Not a session tool by itself: the cal, reminders and mail entries wrap the installed helper.",
+  "version": "1.6.1",
+  "type": "cli",
+  "enabled": false,
+  "agents": [],
+  "scopes": ["personal"],
+  "secrets": [],
+  "cli": {"path": "bin"}
+}

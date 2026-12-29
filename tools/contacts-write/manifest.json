@@ -1,0 +1,17 @@
+{
+  "name": "contacts-write",
+  "description": "Add or edit Owner's Contacts (iCloud) on the Mac mini. YOU CAN ADD AND EDIT CONTACTS once the helper is set up. ALWAYS ask his approval of the exact change first; never delete a contact (there is no delete; if he wants one removed, tell him to do it himself). Fields (JSON): given_name, family_name, organization, birthday (\"YYYY-MM-DD\", \"--MM-DD\" without a year, \"\" clears it), emails and phones ([{\"label\": \"home|work|mobile|iphone|main|school|other|...\", \"value\": \"...\"}]), postal_addresses ([{\"label\", \"street\", \"city\", \"state\", \"postal_code\", \"country\"}]); no notes, no photos. A list replaces the contact's whole list, so include the items to keep. ADD: (1) write the fields as JSON; (2) harbor-contacts-edit hash --input - < c.json checks it; (3) call ask_owner with kind \"approval\", a short question and contact = {\"op\": \"add\", \"contact\": <the fields>}; end your turn; (4) when resumed with APPROVED, run the exact command the resume message gives (harbor-contacts-edit add --approval ask-<n> --input - with that JSON, unchanged) and report the result. EDIT: (1) harbor-contacts-edit find --name Q (or get --id I) prints id, modified and contact; (2) ask_owner with kind \"approval\" and contact = {\"op\": \"update\", \"id\": <id>, \"before\": <that contact object, unchanged>, \"changes\": {only the fields to change}} (Owner sees old -> new per field); end your turn; (3) when resumed with APPROVED, run harbor-contacts-edit update --approval ask-<n> --input - with the JSON the resume message gives. Rejected: do nothing. Each approval works once, for that exact change; contact_changed = the contact was edited since: read it again and ask again. Exit 3 = Contacts editing isn't set up yet (helper missing, older than 1.2.0, or no Contacts access): tell Owner it isn't set up yet and needs the helper setup session; do not try another way. 4 = refused, 6 = not found.",
+  "version": "1.1.0",
+  "type": "cli",
+  "enabled": true,
+  "agents": [
+    "shelly"
+  ],
+  "scopes": [
+    "personal"
+  ],
+  "secrets": [],
+  "cli": {
+    "path": "bin"
+  }
+}

@@ -1,0 +1,199 @@
+#!/usr/bin/python3
+"""Git `update` hook enforcing Agent Harbor ref policy on the authoritative bare repos.
+
+Called by git as: update <refname> <old-sha> <new-sha>, cwd = the bare repo.
+Identity comes from the environment set by harbor-shell (workers over SSH) or by the
+coordinator process running locally as the `harbor` user:
+
+    HARBOR_AGENT   = coordinator | mini-worker | macbook-worker | ...
+    HARBOR_VIA_SSH = 1 when the push arrived through harbor-shell
+
+Policy (exit 0 allow, 1 deny; every decision audited in gateway.sqlite):
+
+  protected branch (HEAD, usually main)  coordinator (local): allow, fast-forward only, no delete
+                                          worker: deny
+  refs/heads/task/*, refs/heads/review/* worker: create if unowned, update/delete if owner
+                                          (lowercase ascii names only, see harbor_common);
+                                          never create review/<x> when it owns task/<x>
+                                          coordinator: delete only
+  This hook only checks. Claims are written by post-receive for refs that were really
+  updated, so a rejected or atomic-failed push never leaves a phantom claim.
+  refs/tags/*                             coordinator only
+  anything else                           deny
+  missing identity / any exception        deny
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))  # gateway/ holds harbor_common.py
+import harbor_common as hc  # noqa: E402
+
+ZERO = "0" * 40
+WORKER_NAMESPACES = ("refs/heads/task/", "refs/heads/review/")
+
+
+def git(*args: str) -> str:
+    return subprocess.run(
+        ["git", *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def protected_ref() -> str:
+    try:
+        head = git("symbolic-ref", "HEAD")
+        return head if head.startswith("refs/heads/") else "refs/heads/main"
+    except subprocess.CalledProcessError:
+        return "refs/heads/main"
+
+
+def is_ancestor(old: str, new: str) -> bool:
+    rc = subprocess.run(
+        ["git", "merge-base", "--is-ancestor", old, new], capture_output=True
+    ).returncode
+    return rc == 0
+
+
+def repo_name() -> str:
+    """Canonical repo name from the git dir (exact directory entry), cross-checked against
+    HARBOR_REPO. Raises ValueError on any mismatch (fail closed)."""
+    git_dir = os.environ.get("GIT_DIR") or os.getcwd()
+    if not os.path.isabs(git_dir):
+        git_dir = os.path.join(os.getcwd(), git_dir)
+    canonical = hc.repo_of_git_dir(git_dir)
+    if canonical is None:
+        raise ValueError("repository name is not canonical: %s" % os.path.basename(git_dir))
+    explicit = os.environ.get("HARBOR_REPO")
+    if explicit and explicit != canonical:
+        raise ValueError("HARBOR_REPO %r does not match repository %r" % (explicit, canonical))
+    return canonical
+
+
+def existing_refs():
+    """Exact ref names present in this repo (for-each-ref lists real names, no case folding)."""
+    out = git("for-each-ref", "--format=%(refname)", *WORKER_NAMESPACES)
+    return set(line for line in out.splitlines() if line)
+
+
+def live_owners(conn, repo: str, ref: str):
+    """Owners of ref, compared case-insensitively (defense in depth against case aliases).
+    A row whose ref no longer exists in the repo (e.g. a claim left by a failed push) is stale
+    and does not count."""
+    present = set(r.lower() for r in existing_refs())
+    rows = conn.execute(
+        "SELECT ref, agent FROM branch_owner WHERE repo=? AND lower(ref)=lower(?)", (repo, ref)
+    ).fetchall()
+    return sorted(set(agent for r, agent in rows if r.lower() in present))
+
+
+def review_author(conn, repo: str, ref: str):
+    """For refs/heads/review/<x>: the live owner of refs/heads/task/<x> (the change's author), or
+    None. Only the author is known at the gateway; the assigned reviewer lives in the
+    coordinator's database, so any other worker may still claim the review branch (harbor-merge
+    re-derives and checks the reviewer at record and merge time)."""
+    prefix = "refs/heads/review/"
+    if not ref.lower().startswith(prefix):
+        return None
+    owners = live_owners(conn, repo, "refs/heads/task/" + ref[len(prefix):])
+    if len(owners) > 1:
+        raise ValueError("task branch for %s has conflicting owners %s" % (ref, owners))
+    return owners[0] if owners else None
+
+
+def decide(ref: str, old: str, new: str, agent: str, via_ssh: bool, conn, repo: str):
+    """Return (allow: bool, reason: str). Never writes: ownership claims and releases are
+    recorded by post-receive, only for refs git actually created, updated or deleted."""
+    is_delete = new == ZERO
+    is_create = old == ZERO
+    is_coordinator = agent == "coordinator" and not via_ssh
+
+    if agent == "coordinator" and via_ssh:
+        return False, "coordinator identity cannot be claimed over ssh"
+
+    if ref == protected_ref():
+        if not is_coordinator:
+            return False, "only the coordinator may update %s" % ref
+        if is_delete:
+            return False, "deleting the protected branch is not allowed"
+        if not is_create and not is_ancestor(old, new):
+            return False, "non-fast-forward update to protected branch rejected"
+        return True, "coordinator fast-forward"
+
+    if ref.startswith(WORKER_NAMESPACES) or ref.lower().startswith(WORKER_NAMESPACES):
+        if not hc.worker_ref_ok(ref):
+            return False, ("invalid worker ref name %s (lowercase ascii task/ or review/ only)"
+                           % ref)
+        owners = live_owners(conn, repo, ref)
+        if is_coordinator:
+            if is_delete:
+                return True, "coordinator deleted branch (owner was %s)" % (
+                    ",".join(owners) or None)
+            return False, "coordinator may only delete task/review branches"
+        # worker
+        if any(o != agent for o in owners):
+            return False, "branch owned by %s" % ",".join(o for o in owners if o != agent)
+        if not owners:
+            if is_create:
+                author = review_author(conn, repo, ref)
+                if author is not None and author == agent:
+                    # Review S2: the author must not claim the review branch of its own change;
+                    # harbor-merge would reject it anyway, but the claim would lock the real
+                    # reviewer out and force an owner override.
+                    return False, ("%s owns the task branch; the author cannot create its review"
+                                   " branch" % agent)
+                return True, "branch claimed by %s" % agent
+            if is_delete:
+                return False, "cannot delete an unowned branch"
+            return False, "branch exists without a recorded owner (coordinator must delete it)"
+        if is_delete:
+            return True, "owner deleted branch"
+        return True, "owner update"
+
+    if ref.startswith("refs/tags/"):
+        if is_coordinator:
+            return True, "coordinator tag"
+        return False, "only the coordinator may push tags"
+
+    return False, "ref namespace not allowed: %s" % ref
+
+
+def main(argv) -> int:
+    if len(argv) != 4:
+        hc.deny("update hook expects <ref> <old> <new>")
+    ref, old, new = argv[1], argv[2], argv[3]
+    agent = os.environ.get("HARBOR_AGENT") or None
+    via_ssh = bool(os.environ.get("HARBOR_VIA_SSH"))
+    repo = os.environ.get("HARBOR_REPO") or None
+    conn = None
+    try:
+        conn = hc.open_db()
+        if not agent:
+            hc.audit("denied", "no HARBOR_AGENT identity", repo, None, via_ssh, ref, old, new, conn)
+            hc.deny("no agent identity")
+        repo = repo_name()
+        allow, reason = decide(ref, old, new, agent, via_ssh, conn, repo)
+        hc.audit("allowed" if allow else "denied", reason, repo, agent, via_ssh, ref, old, new, conn)
+        if not allow:
+            hc.deny(reason)
+        return 0
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        try:
+            if conn is not None:
+                conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        hc.audit("denied", "hook error: %s" % exc, repo, agent, via_ssh, ref, old, new)
+        hc.deny("internal error, failing closed: %s" % exc)
+        return 1
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

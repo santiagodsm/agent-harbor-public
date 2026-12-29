@@ -1,0 +1,18 @@
+#!/bin/zsh
+# harbor-handoff (catalog entry tools/handoff; task 0142).
+#   harbor-handoff --to shelly|inky --goal TEXT
+# Writes the hand-over request to $HARBOR_HANDOFF_FILE (set by the worker for chat turns); after the
+# turn the worker asks the coordinator for one chat task for that agent in the same chat.
+# JSON out; exit 2 usage, 3 not in a chat turn, 5 not written.
+set -euo pipefail
+py=${HARBOR_TOOLS_PYTHON:-}
+if [[ -z $py ]]; then
+  for c in $HOME/agent-harbor/venv/bin/python $HOME/agent-system/worker-venv/bin/python; do
+    if [[ -x $c ]]; then py=$c; break; fi
+  done
+fi
+if [[ -z $py || ! -x $py ]]; then
+  print -r -- '{"ok": false, "error": "not_installed", "message": "worker Python not found"}'
+  exit 3
+fi
+exec $py -I -m agent_harbor.worker.handoff "$@"

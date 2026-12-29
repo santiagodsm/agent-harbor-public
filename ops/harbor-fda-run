@@ -1,0 +1,39 @@
+#!/usr/bin/python3
+"""Run one command as a CHILD of this Python, so macOS privacy (TCC) attributes it to us.
+
+  <Full Disk Access python> harbor-fda-run <program> [args...]
+
+Why (WP1, 2026-10-26): a launchd job's "responsible process" is the program launchd started.
+Only two binaries on the mini have Full Disk Access: the uv Python 3.12.12 and the pinned Claude
+Code. A job started as /bin/zsh would make its `cp` to /Volumes/HomeData ask for permission (an
+invisible prompt on the headless mini, the 2026-10-26 incident). Started through this launcher by
+the granted Python, the whole process tree is attributed to that Python. The launcher never
+exec()s (that would change the responsible binary); it waits for the child, forwards SIGTERM /
+SIGINT / SIGHUP and exits with the child's code. Python 3.9-compatible, standard library only.
+"""
+from __future__ import annotations
+
+import signal
+import subprocess
+import sys
+
+
+def main(argv) -> int:
+    if len(argv) < 2 or not argv[1].startswith("/"):
+        sys.stderr.write("usage: harbor-fda-run /absolute/program [args...]\n")
+        return 2
+    child = subprocess.Popen(argv[1:])
+
+    def forward(signum, _frame):
+        try:
+            child.send_signal(signum)
+        except OSError:
+            pass
+
+    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(s, forward)
+    return child.wait()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

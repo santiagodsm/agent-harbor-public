@@ -1,0 +1,10 @@
+{
+  "name": "harbor-hello",
+  "description": "Example skill that proves the catalog loading path: replies with a fixed greeting token.",
+  "version": "1.0.0",
+  "type": "skill",
+  "enabled": false,
+  "agents": ["shelly", "inky", "mini-worker", "macbook-worker", "family:*"],
+  "scopes": ["*"],
+  "secrets": []
+}

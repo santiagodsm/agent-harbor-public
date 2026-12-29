@@ -1,0 +1,24 @@
+#!/bin/zsh
+# harbor-drive (catalog entry tools/drive; the design notes; OPERATIONS 14, 25; task 0063).
+# The owner's whole Google Drive through Drive for desktop on the mini (nothing Shelly-specific).
+# Every command takes --account personal|work (default personal = owner@example.com;
+# work = owner@work.example).
+#   harbor-drive accounts                   the accounts and whether each is signed in here
+#   harbor-drive ls [PATH]                  default "My Drive"; "" = the account folder (My Drive, Shared drives)
+#   harbor-drive find TEXT [PATH]           names containing TEXT, folder listings only (depth 4)
+#   harbor-drive read PATH [--max-bytes N]  text of one file, fenced as untrusted data
+#   harbor-drive write PATH [--replace] < data   new file anywhere in My Drive or a shared drive;
+#                                           --replace keeps a copy of the old version next to it
+#   harbor-drive mkdir PATH                 create a folder (and missing parents)
+#   harbor-drive rm PATH                    delete a file or empty folder   } risky item 3: blocked until
+#   harbor-drive mv PATH DEST               move/rename, never over anything } the owner approves the exact command
+# Every access in a child process with a timeout (listing 10 s, the rest 60 s). JSON out;
+# exit 4 = refused, 5 = Drive unavailable now (retry later), 6 = not found.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+py=$HOME/agent-harbor/venv/bin/python
+if [[ ! -x $py ]]; then
+  print -r -- '{"ok": false, "error": "not_installed", "message": "app venv missing"}'
+  exit 3
+fi
+exec $py -I -m agent_harbor.engine.tool_cli drive "$@"

@@ -1,0 +1,14 @@
+{
+  "name": "browser",
+  "description": "Drive a real Chromium browser for one task (the design notes). Pauses and asks Owner to take over for CAPTCHAs and logins. Never pays, buys, books, subscribes or logs in on its own; those need an approval. Mini only; person, scope and task come from the worker, never from the model.",
+  "version": "1.0.0",
+  "type": "mcp",
+  "enabled": true,
+  "agents": ["shelly", "inky", "family:*"],
+  "scopes": ["personal", "personal:*", "family:*"],
+  "machines": ["mini"],
+  "mcp": {
+    "command": "${HARBOR_PYTHON}",
+    "args": ["-I", "${HARBOR_ENTRY_DIR}/server.py"]
+  }
+}

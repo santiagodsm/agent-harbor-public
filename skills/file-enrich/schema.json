@@ -1,0 +1,158 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "amounts": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "currency": {
+            "pattern": "^([A-Z]{3})?$",
+            "type": "string"
+          },
+          "value": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "value",
+          "currency"
+        ],
+        "type": "object"
+      },
+      "maxItems": 20,
+      "type": "array"
+    },
+    "category": {
+      "enum": [
+        "family",
+        "finance",
+        "health",
+        "home",
+        "identity",
+        "learning",
+        "media",
+        "notes",
+        "other",
+        "projects",
+        "travel",
+        "work"
+      ],
+      "type": "string"
+    },
+    "confidence": {
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+    },
+    "dates": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "date": {
+            "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+            "type": "string"
+          },
+          "what": {
+            "maxLength": 120,
+            "type": "string"
+          }
+        },
+        "required": [
+          "date",
+          "what"
+        ],
+        "type": "object"
+      },
+      "maxItems": 20,
+      "type": "array"
+    },
+    "doc_date": {
+      "pattern": "^(\\d{4}-\\d{2}-\\d{2})?$",
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "document",
+        "photo",
+        "screenshot",
+        "other"
+      ],
+      "type": "string"
+    },
+    "orgs": {
+      "items": {
+        "maxLength": 120,
+        "type": "string"
+      },
+      "maxItems": 20,
+      "type": "array"
+    },
+    "people": {
+      "items": {
+        "maxLength": 120,
+        "type": "string"
+      },
+      "maxItems": 20,
+      "type": "array"
+    },
+    "reasons": {
+      "items": {
+        "maxLength": 200,
+        "type": "string"
+      },
+      "maxItems": 5,
+      "type": "array"
+    },
+    "sensitive": {
+      "type": "boolean"
+    },
+    "sensitive_reason": {
+      "maxLength": 200,
+      "type": "string"
+    },
+    "subfolder": {
+      "maxLength": 60,
+      "pattern": "^([a-z0-9]+(-[a-z0-9]+)*)?$",
+      "type": "string"
+    },
+    "summary": {
+      "maxLength": 1500,
+      "type": "string"
+    },
+    "tags": {
+      "items": {
+        "maxLength": 120,
+        "type": "string"
+      },
+      "maxItems": 20,
+      "type": "array"
+    },
+    "text": {
+      "maxLength": 50000,
+      "type": "string"
+    },
+    "title": {
+      "maxLength": 200,
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "title",
+    "doc_date",
+    "category",
+    "subfolder",
+    "tags",
+    "people",
+    "orgs",
+    "amounts",
+    "dates",
+    "summary",
+    "text",
+    "sensitive",
+    "sensitive_reason",
+    "confidence",
+    "reasons"
+  ],
+  "type": "object"
+}

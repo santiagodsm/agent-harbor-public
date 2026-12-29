@@ -1,0 +1,10 @@
+{
+  "name": "file-enrich",
+  "description": "Instructions and JSON verdict schema of the file pipeline's file_enrich step (read by worker/runner_file_enrich.py; never staged into chat sessions).",
+  "version": "1.1.0",
+  "type": "skill",
+  "enabled": false,
+  "agents": [],
+  "scopes": ["*"],
+  "secrets": []
+}

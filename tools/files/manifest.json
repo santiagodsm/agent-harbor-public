@@ -1,0 +1,15 @@
+{
+  "name": "files",
+  "description": "File library catalog (harbor-files, the design notes): files_find, files_get, files_recent, files_reprocess over the localhost API on the Mac mini. Read-only except reprocess; scope-limited by the caller token. Token: Keychain item harbor-files-token-agents, else HARBOR_FILES_TOKEN_AGENTS in ~/agent-harbor/config/secrets.env (0600, owner only); not loaded while both are missing.",
+  "version": "1.0.0",
+  "type": "mcp",
+  "enabled": true,
+  "agents": ["shelly"],
+  "scopes": ["*"],
+  "secrets": [{"env": "HARBOR_FILES_TOKEN", "keychain": "harbor-files-token-agents"}],
+  "mcp": {
+    "command": "${HARBOR_PYTHON}",
+    "args": ["-I", "${HARBOR_ENTRY_DIR}/server.py"],
+    "env": {"HARBOR_FILES_PORT": "8745"}
+  }
+}
